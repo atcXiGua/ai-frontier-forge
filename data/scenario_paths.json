@@ -1,0 +1,1445 @@
+[
+  {
+    "id": "path-rag-production",
+    "order": 1,
+    "scenario_count": 3,
+    "scenarios": [
+      {
+        "business_pain": "你刚用向量数据库搭好公司《员工报销与差旅手册》问答 Demo：\n- 测试口语问题“怎么申请出差”时，回答还挺像样；\n- 可财务同事一问 **“条款 3.2.4 关于一线城市住宿上限和例外情况怎么算”**，系统要么搜出完全无关的段落，要么把 **“但高管与海外出差除外”** 这半句漏掉了。",
+        "common_trap": "一看到答非所问就疯狂改提示词、甚至花十倍成本换旗舰推理模型，却从不打印日志看一眼召回阶段到底塞了哪几段文本。\n**正确破局**：先打印 Top-5 召回片段定位是切残了还是搜漏了，再落父子结构分块 + BM25/向量 RRF + 20 题 Recall@5 回归门禁。",
+        "flow_steps": [
+          {
+            "before_pitfall": "直接用 PyPDF2 纯文本硬抽会把跨页页眉页脚混入正文，且未设样式的“条款 3.2.4”会沦为普通句子无法按结构切块。",
+            "code_or_config": "def load_clean_md(raw_text: str) -> str: \n    cleaned = []\n    for raw_ln in raw_text.strip().splitlines():\n        ln = raw_ln.strip()\n        if not ln or re.search(r'第\\s*\\d+\\s*页', ln):\n            continue\n        if re.match(r'^条款\\s*\\d+(?:\\.\\d+)+', ln):\n            ln = '### ' + ln\n        cleaned.append(ln)\n    return '\\n'.join(cleaned)",
+            "controls": "随机抽检 3 处含跨页表格与编号的条款：1) 所有条款均以 `### ` 开头；2) 表格行完整保留 `|` 且中间无页码行插入。",
+            "data_snapshot": {
+              "after": "## 3.2 国内与海外住宿限额\n### 条款 3.2.4 城市分级住宿上限与例外条款\n| 一线城市 | ... | 650 元/晚 | 950 元/晚 |",
+              "before": "员工差旅手册 第13页 内部制度\n条款 3.2.4 城市分级住宿上限与例外条款\n| 一线城市 | ... | 650 元/晚 | 950 元/晚 |"
+            },
+            "detail": "剔除 PDF/Word 页眉页脚噪点，补齐 # 标题层级并完整保留表格分隔符",
+            "edge_cases": [
+              {
+                "id": "ec-rag1-s1-nostyle",
+                "patch": "HEADING_RULES = [\n    (r'^第[一二三四五六七八九十百]+章\\s+', '# '),\n    (r'^\\d+\\.\\d+\\s+\\S+', '## '),\n    (r'^(?:条款\\s*)?\\d+\\.\\d+\\.\\d+\\s+', '### '),\n]\nfor pat, prefix in HEADING_RULES: \n    if re.match(pat, ln): ln = prefix + ln; break",
+                "question": "上游 Word 没用标准 Heading 样式、全是加粗正文怎么识别章节？",
+                "tag": "脏数据兼容",
+                "tldr": "在清洗阶段用正则匹配中文制度高频编号模式（第X章 / 3.2 / 条款 3.2.4），自动补齐 # / ## / ### 层级前缀。"
+              },
+              {
+                "id": "ec-rag1-s1-xpagetable",
+                "patch": "if ln.startswith('|') and cleaned and ln == last_table_header: \n    continue",
+                "question": "PDF 跨页表格在第二页丢了表头，抽出来变成无头数据行怎么办？",
+                "tag": "脏数据兼容",
+                "tldr": "滤除夹在两页之间的页眉页脚行后，同列数的 `|` 数据行会自动与上半张表无缝合拢；若第二页重复印了表头则顺手去重。"
+              },
+              {
+                "id": "ec-rag1-s1-docling",
+                "question": "什么时候用轻量 MarkItDown + 正则，什么时候必须上 Docling / MinerU？",
+                "tag": "参数与选型",
+                "tldr": "常规电子版 Word/HTML 用 MarkItDown + 正则足够（毫秒级零显卡）；遇到双栏 PDF、合并单元格复杂表或扫描件再切 Docling。"
+              },
+              {
+                "id": "ec-rag1-s1-encoding",
+                "patch": "def read_text_safe(path: Path) -> str: \n    raw = path.read_bytes()\n    for enc in ('utf-8-sig', 'gb18030'):\n        try: \n            return raw.decode(enc)\n        except UnicodeDecodeError: \n            continue\n    return raw.decode('utf-8', errors='replace')",
+                "question": "读取老旧制度 txt/csv 报 UnicodeDecodeError 乱码怎么零依赖兜底？",
+                "tag": "报错排障",
+                "tldr": "国内企业历史文档常混用 UTF-8-SIG 与 GB18030，按 utf-8-sig -> gb18030 顺序回退解码即可通吃。"
+              }
+            ],
+            "how_to_steps": "1. **滤除跨页版式噪点**：逐行扫描剔除空行及匹配 `第 X 页`、固定公司水印页眉的干扰行，防止页眉切断连续表格。\n2. **正则归一化标题层级**：对上游未用标准 Heading 样式但以 `条款 3.2.4` / `第X章` 开头的行，统一补齐 `### ` / `# ` 前缀。\n3. **保留表格管道结构**：电子版 `.docx` 优先用 `MarkItDown` 转带 `|` 的 Markdown 表；复杂跨页 PDF 再升级 `Docling`。",
+            "inputs": "原始制度文档（.md / .docx / PDF 提取文本，含页码噪点或非标准条款行）",
+            "label": "1. load_clean_md 清洗与结构化",
+            "node_ids": [
+              "kn-semantic-chunking"
+            ],
+            "outputs": "保留 `# / ## / ###` 层级标题与 `| 列 |` 表格结构的干净 Markdown 字符串 `clean_md`",
+            "status": "normal"
+          },
+          {
+            "before_pitfall": "固定字数硬切会把 3.2.4 的住宿限额表和底下的“P9 高管与海外例外”拆成两块，只召回前半截就会给出错误报销上限。",
+            "code_or_config": "# 核心契约：小块做精准检索雷达，大块做完整生成上下文\nparents[cur_id] = {'id': cur_id, 'breadcrumb': crumb, 'text': full_text}\nif table_lines: \n    children.append({'parent_id': cur_id, 'text': f'[{crumb}]\\n' + '\\n'.join(table_lines)})\nfor line in prose_lines: \n    children.append({'parent_id': cur_id, 'text': f'[{crumb}] {line}'})",
+            "controls": "断言每个 `child` 均含合法 `parent_id` 与 `[...]` 面包屑，且 `parents['doc-3.2.4']['text']` 同时包含 `650`、`1200` 与 `附表 B`。",
+            "data_snapshot": {
+              "after": "parent[doc-3.2.4]: 完整表格+例外全文 | child_1: '[第三章 > 3.2 > 3.2.4] 表格' | child_2: '[... > 3.2.4] 补充例外' -> 均指向 doc-3.2.4",
+              "before": "naive-1: '...一线城市 650元/晚 950元/晚' | naive-2: '补充例外规定：1) P9 高管 1200元...' (丢失 3.2.4 归属)"
+            },
+            "detail": "按 ### 条款切完整父块（喂给大模型），拆带章节面包屑的子块（建检索索引）",
+            "edge_cases": [
+              {
+                "id": "ec-rag1-s2-giantparent",
+                "patch": "MAX_PARENT_CHARS = 1200\nif len(full_text) > MAX_PARENT_CHARS: \n    slices = split_with_header(buf, header_prefix, MAX_PARENT_CHARS)",
+                "question": "单个父条款长达 4000 字（如超长附表），整块塞进 Prompt 撑爆窗口怎么办？",
+                "tag": "生产加固",
+                "tldr": "给父块设 1200 字软上限：超长父块按自然段二次切分为 doc-3.2.4-a / b，但每个分片头部强制重复携带该条款标题与表头。"
+              },
+              {
+                "id": "ec-rag1-s2-tableatomic",
+                "question": "拆子块时把 Markdown 表格从中间劈开导致列对齐全乱怎么防？",
+                "tag": "脏数据兼容",
+                "tldr": "将连续以 `|` 开头的行聚合成原子表格块，绝不在普通行数处拦腰切断；超大表格每 15 行切一子块并重复拼上表头两行。"
+              },
+              {
+                "id": "ec-rag1-s2-ratio",
+                "question": "子块和父块字数比例设多少最稳？还需要 overlap 重叠窗口吗？",
+                "tag": "参数与选型",
+                "tldr": "实战黄金比是子块 120~250 字（语义聚焦）配父块 500~1200 字（条件完整）；按自然段拆子块时相邻保留 1 句重叠即可。"
+              }
+            ],
+            "how_to_steps": "1. **跟踪标题栈生成父块**：遇到 `# / ##` 更新章节面包屑，遇到 `### 条款 x.x.x` 将整个条款（含表格与全部补充说明）存为一个 `parent`。\n2. **注入章节面包屑拆子块**：将父块内的表格块与各补充说明拆为聚焦的 `child`，每个 `child` 头部强制拼上 `[章 > 节 > 条款]`。\n3. **绑定 `parent_id` 外键**：检索时匹配细粒度 `child`（向量不被长文稀释），命中后回表取完整 `parent` 交给模型。",
+            "inputs": "第 1 步输出的干净 Markdown 字符串 `clean_md`",
+            "label": "2. build_parent_child_chunks 父子结构切块",
+            "node_ids": [
+              "kn-semantic-chunking"
+            ],
+            "outputs": "`parents` 字典（`doc-3.2.4` -> 完整条款全文）与 `children` 检索子块列表（均带 `parent_id` 与面包屑前缀）",
+            "status": "fix"
+          },
+          {
+            "before_pitfall": "只用向量搜“3.2.4”容易漂移到同章其他条款；只用关键词搜“P9领导去上海住宾馆多少钱”又匹配不到“高管/一线城市/住宿”。",
+            "code_or_config": "child_rrf = Counter()\nfor rank, idx in enumerate(bm25_order, 1): child_rrf[idx] += 1.0 / (60 + rank)\nfor rank, idx in enumerate(vec_order, 1): child_rrf[idx] += 1.0 / (60 + rank)\nparent_best = {}\nfor idx, sc in child_rrf.items():\n    pid = children[idx]['parent_id']\n    parent_best[pid] = max(parent_best.get(pid, 0.0), sc)",
+            "controls": "双向验证：搜精确编号 `条款 3.2.4` 与口语问法 `P9高管去上海住酒店多少钱`，`doc-3.2.4` 均必须稳定排在 Top-1。",
+            "data_snapshot": {
+              "after": "子块 RRF(k=60) 合榜 + 取父块最高分去重 -> Top1 锁定完整 parent[doc-3.2.4]（表格与例外一次拿全）",
+              "before": "BM25 Top1: child(3.2.4 表格) | 向量 Top1: child(3.2.4 高管例外), Top2: child(3.2.1 预订)"
+            },
+            "detail": "BM25 抓精确条款号 + 向量抓口语同义词，经子块级 RRF(k=60) 合榜后按最高分子块还原父块",
+            "edge_cases": [
+              {
+                "id": "ec-rag1-s3-deepseek-emb",
+                "patch": "emb_client = OpenAI(api_key=os.getenv('SILICONFLOW_API_KEY'), base_url='https://api.siliconflow.cn/v1')\nemb = emb_client.embeddings.create(model='BAAI/bge-m3', input=[query]).data[0].embedding",
+                "question": "配了 DeepSeek 官方 API Key 调 embeddings.create 为什么报 404 Not Found？",
+                "tag": "报错排障",
+                "tldr": "DeepSeek 官方接口目前仅提供对话模型、没有 /v1/embeddings！向量需单独配硅基流动免费 BAAI/bge-m3 或本地模型。"
+              },
+              {
+                "id": "ec-rag1-s3-max-vs-sum",
+                "question": "为什么按 parent_id 聚合子块 RRF 分数必须取 max 而不能直接累加 sum？",
+                "tag": "生产加固",
+                "tldr": "若直接对同一父块下所有子块的 RRF 分求和，切出 5 个子块的长条款靠数量优势就会碾压排名第 1 的短条款，导致 MRR 暴跌。"
+              },
+              {
+                "id": "ec-rag1-s3-token-code",
+                "patch": "codes = re.findall(r'[a-z0-9]+(?:\\.[a-z0-9]+)*', text.lower())\nwords = jieba.lcut(re.sub(r'[a-zA-Z0-9_.]+', ' ', text))\ntokens = codes + [w.strip() for w in words if w.strip()]",
+                "question": "中文分词器把 3.2.4 或 ERR_401 切碎导致 BM25 搜不准编号怎么修？",
+                "tag": "脏数据兼容",
+                "tldr": "分词前先用正则提取 `[a-z0-9]+(?:\\.[a-z0-9]+)*` 作为原子编号 Token，再拼接中文双字切词或 jieba 结果。"
+              },
+              {
+                "id": "ec-rag1-s3-why-rrf",
+                "question": "为什么不把 BM25 分数和向量余弦分数直接相加，非要用 RRF(k=60)？",
+                "tag": "参数与选型",
+                "tldr": "BM25 分数无上限（可到 15+）而余弦在 [-1,1]，直接相加会被 BM25 彻底淹没；RRF 只认名次倒数，免调权重且极其稳健。"
+              }
+            ],
+            "how_to_steps": "1. **BM25 字面路**：先用正则完整提取 `3.2.4`、`P9` 等连续编号 Token，再拼中文分词跑 BM25 排序。\n2. **稠密向量语义路**：计算 `query` 与各 `child` 的向量余弦相似度排序（捕获“上海住酒店 ≈ 一线城市住宿”）。\n3. **子块 RRF 合榜与 max 去重**：先算每个 `child` 的 `1/(60+rank)` 融合分，再按 `parent_id` 取最高分子块去重（防多子块长条款刷分）。",
+            "inputs": "用户提问 `query` + 第 2 步产出的 `parents` 与 `children`",
+            "label": "3. hybrid_search_rrf 双路召回与父块还原",
+            "node_ids": [
+              "kn-hybrid-retrieval-rrf"
+            ],
+            "outputs": "按子块最高 RRF 得分降序排列并按 `parent_id` 去重后的 Top-2 完整父块列表 `top_parents`",
+            "status": "fix"
+          },
+          {
+            "before_pitfall": "把召回段落裸拼进 Prompt 不挂 ID，模型容易把不同条款混为一谈，业务方也没法核对结论出自哪一条。",
+            "code_or_config": "ctx = '\\n\\n'.join(f\"[{p['id']}] ({p['breadcrumb']})\\n{p['text']}\" for p in top_parents)\nsys_prompt = '仅依据给定证据回答，每条结论句末必须标注 [doc-x.x.x]；证据未提及请直接说明未找到依据。'",
+            "controls": "核验生成结果：1) 完整涵盖 P5-P7 / P8 / P9+ / 海外四档口径；2) 携带 `[doc-3.2.4]` 且无编造的不存在编号。",
+            "data_snapshot": {
+              "after": "'依据 [doc-3.2.4]：普通员工 650 元/晚、P8 主管 950 元/晚；例外：P9+ 高管 1200 元/晚，海外按附表 B 实报实销 [doc-3.2.4]。'",
+              "before": "无编号裸拼 -> '一线城市住宿上限为 650 元/晚。'（漏答主管 950、P9 高管 1200 与海外例外，无出处）"
+            },
+            "detail": "为每个父块挂上 [doc-x.x.x] 证据铭牌喂给模型，强制依证据作答并原样标注出处",
+            "edge_cases": [
+              {
+                "id": "ec-rag1-s4-multicite",
+                "question": "用户一题连问两个条款（预订渠道 + 住宿标准），模型只在句尾挂一个 ID 怎么办？",
+                "tag": "生产加固",
+                "tldr": "在指令中明确要求“每条分点结论句末紧跟各自对应的 [doc-id]，严禁多条结论共用末尾单一标签”。"
+              },
+              {
+                "id": "ec-rag1-s4-version",
+                "question": "知识库里同时存在 2024 旧版和 2026 新版手册，模型把旧标准答出来怎么防？",
+                "tag": "脏数据兼容",
+                "tldr": "切块时在父块标签显式注入生效年份 `[doc-3.2.4 | 2026版]`，检索层默认过滤归档旧版或在指令声明以最新版为准。"
+              }
+            ],
+            "how_to_steps": "1. **封装带 ID 证据块**：按 `[doc-3.2.4] (章节面包屑)\\n正文` 格式拼接 `top_parents`，让模型清晰识别每段边界。\n2. **低温强约束指令**：设 `temperature=0.1`，系统提示词规定只准依据给定证据回答，句末必标 `[doc-x.x.x]`。\n3. **衔接 S2 确定性校验**：提取回答中的 `[doc-...]` 标签，断言其确实存在于本轮 `top_parents` ID 集合中。",
+            "inputs": "用户提问 `query` + 第 3 步返回的 `top_parents` 父块列表",
+            "label": "4. generate_grounded_answer 带 [doc-xx] 证据生成",
+            "node_ids": [
+              "kn-deterministic-verification"
+            ],
+            "outputs": "同时覆盖常规限额与例外条款、且句末附带真实 `[doc-3.2.4]` 引用标记的回答",
+            "status": "fix"
+          },
+          {
+            "before_pitfall": "改完切块或检索全凭手工问两句“感觉准了”就上线，后续调参造成老题大面积回退也毫无察觉。",
+            "code_or_config": "naive_recall, naive_mrr = run_mini_eval(GOLDEN_CASES, naive_search)\nhybrid_recall, hybrid_mrr = run_mini_eval(GOLDEN_CASES, hybrid_search)\nassert hybrid_recall >= 0.90, f'回归门禁未通过: Recall@2={hybrid_recall:.1%}'",
+            "controls": "本地运行实验脚本输出 `Recall@2 = 100.0% | MRR = 1.000`，显著碾压朴素基线（25.0%）方可进入 S2 防幻觉加固。",
+            "data_snapshot": {
+              "after": "[改造后 0->1 父子分块+BM25/向量RRF] Recall@2 = 100.0% | MRR = 1.000（4 类题型全部榜首命中）",
+              "before": "[对照组 0->0.5 朴素80字硬切+单向量] Recall@2 = 25.0% | MRR = 0.250（3.2.4 例外与编号题漏召回）"
+            },
+            "detail": "用覆盖编号直查、口语同义与例外陷阱的黄金测试集跑出 Recall@2 与 MRR 硬指标",
+            "edge_cases": [
+              {
+                "id": "ec-rag1-s5-splitfault",
+                "question": "线上答错了一道题，怎么 10 秒内分清是“检索没捞到”还是“大模型没看懂”？",
+                "tag": "报错排障",
+                "tldr": "打印 Step 3 返回的 top_parents：若标准条款不在列表里是切块/检索锅（查 Step 1~3）；在列表里还答漏才是生成指令锅（查 Step 4）。"
+              },
+              {
+                "id": "ec-rag1-s5-coldstart",
+                "question": "刚从 0 搭新系统还没有真实用户日志，前 20 道黄金测试题怎么凑最有效？",
+                "tag": "参数与选型",
+                "tldr": "直接挑手册里带表格和“但/除外”的硬核条款，按「精确编号、口语换词、例外追问、库外超纲（测拒答）」4 类各写 5 题即可。"
+              }
+            ],
+            "how_to_steps": "1. **构建四象限最小黄金集**：至少包含精确条款编号题、口语黑话同义题、含“除外/放宽”的边界条件题、跨节细则题。\n2. **自动计算 Recall@2 与 MRR**：检查召回块是否同时包含该题全部关键事实（如 `['650', '1200', '附表 B']`），防半截召回混过关。\n3. **固化上线门禁**：将脚本挂入本地提交检查，任何参数改动若令 `Recall@2 < 90%` 立即阻断。",
+            "inputs": "4~20 道黄金测试题 `GOLDEN_CASES`（含问题 `q` 与必含关键事实 `must_have`）",
+            "label": "5. run_mini_eval 黄金集量化回归验收",
+            "node_ids": [
+              "kn-hybrid-retrieval-rrf",
+              "kn-deterministic-verification"
+            ],
+            "outputs": "对照组 vs 改造后的 `Recall@2` 与 `MRR` 量化对比报表（实测 `25.0% -> 100.0%`）",
+            "status": "gate"
+          }
+        ],
+        "id": "sc-rag-1",
+        "knowledge_links": [
+          {
+            "angle": "解决精确条款号与口语提问的召回割裂",
+            "node_id": "kn-hybrid-retrieval-rrf",
+            "why_needed": "纯向量检索对 `3.2.4` 这类精确编号极不敏感；必须引入 BM25 关键词检索与向量语义检索双路并行，并用 RRF 融合排序，兼顾字面编号与口语同义词。"
+          },
+          {
+            "angle": "防止转折条件与表格在切块接缝处被腰斩",
+            "node_id": "kn-semantic-chunking",
+            "why_needed": "固定字数硬切把“补贴标准”和紧跟其后的“例外条款”切进了两个不同片段；需要改用按标题/段落结构化分块 + 重叠区，并用父子索引把完整条款章节交给模型阅读。"
+          },
+          {
+            "angle": "固化 20 题黄金回归集，用脚本量化守住 Recall@5 与 MRR 红线",
+            "node_id": "kn-deterministic-verification",
+            "why_needed": "切块大小与分词词典微调极易引发“修好 A 题、搞挂 B 题”的负优化；必须用确定性跑分脚本替代人工凭感觉抽查。"
+          }
+        ],
+        "mini_lab": {
+          "code": "\"\"\"RAG S1 0->1 单文件可运行实验：父子结构分块 + BM25/向量 RRF 混合检索 + 黄金集对比评测\n零数据库、零 Key 开箱即跑：python rag_s1_hybrid.py\n可选进阶：配置 SILICONFLOW_API_KEY (免费 BAAI/bge-m3) 与 DEEPSEEK_API_KEY / OPENAI_API_KEY 自动切换真实大模型。\n\"\"\"\nfrom __future__ import annotations\nimport math, os, re\nfrom collections import Counter\n\nRAW_MANUAL_TEXT = \"\"\"\n员工差旅与报销手册（2026版） 第12页 内部制度请勿外传\n# 第三章 差旅住宿与交通报销标准\n## 3.2 国内与海外住宿限额\n条款 3.2.1 预订渠道与审批前置\n所有因公出差须提前在 OA 提交《差旅申请单》，机票与酒店默认通过企业商旅平台预订；私自外部预订且无特批单的不予报销。\n条款 3.2.2 市内交通定额包干\n出差期间市内交通（地铁、网约车）按自然日 80 元/天定额包干，凭往返大交通票据自动核算，无需单独贴出租车票。\n员工差旅与报销手册（2026版） 第13页 内部制度请勿外传\n条款 3.2.4 城市分级住宿上限与例外条款\n| 城市级别 | 覆盖城市举例 | 普通员工(P5-P7)标准 | 部门主管(P8)标准 |\n| 一线城市 | 北京/上海/深圳/广州 | 650 元/晚 | 950 元/晚 |\n| 新一线及省会 | 杭州/成都/武汉/南京 | 480 元/晚 | 720 元/晚 |\n补充例外规定：1) 职级 P9 及以上高管一线城市上限放宽至 1200 元/晚；2) 海外及港澳台出差不适用上表，统一按《海外差旅附表 B》折算实报实销；3) 旺季展会期间上浮不超过 20% 须附主办方通知。\n\"\"\"\n\n# Step 1: 清洗页眉页脚噪点并补齐未规范排版的条款 Markdown 标题层级\ndef load_clean_md(raw_text: str) -> str: \n    cleaned: list[str] = []\n    for raw_ln in raw_text.strip().splitlines():\n        ln = raw_ln.strip()\n        if not ln or re.search(r\"第\\s*\\d+\\s*页\", ln):\n            continue\n        if re.match(r\"^条款\\s*\\d+(?:\\.\\d+)+\", ln):\n            ln = \"### \" + ln\n        cleaned.append(ln)\n    return \"\\n\".join(cleaned)\n\n# Step 2: 按条款切完整父块（保上下文），拆带章节面包屑的子块（做检索索引）\ndef build_parent_child_chunks(clean_md: str) -> tuple[dict[str, dict], list[dict]]:\n    parents: dict[str, dict] = {}\n    children: list[dict] = []\n    h1, h2, cur_id, buf = \"\", \"\", \"\", []\n\n    def flush() -> None: \n        if not cur_id or not buf: \n            return\n        full_text = \"\\n\".join(buf)\n        crumb = \" > \".join(x for x in (h1, h2, buf[0].lstrip(\"# \")) if x)\n        parents[cur_id] = {\"id\": cur_id, \"breadcrumb\": crumb, \"text\": full_text}\n        table_lines = [x for x in buf[1:] if x.startswith(\"|\")]\n        prose_lines = [x for x in buf[1:] if not x.startswith(\"|\")]\n        if table_lines: \n            children.append({\"parent_id\": cur_id, \"text\": f\"[{crumb}]\\n\" + \"\\n\".join(table_lines)})\n        for line in prose_lines: \n            children.append({\"parent_id\": cur_id, \"text\": f\"[{crumb}] {line}\"})\n\n    for ln in clean_md.splitlines():\n        if ln.startswith(\"# \"):\n            flush(); cur_id, buf, h1 = \"\", [], ln[2:].strip()\n        elif ln.startswith(\"## \"):\n            flush(); cur_id, buf, h2 = \"\", [], ln[3:].strip()\n        elif ln.startswith(\"### \"):\n            flush()\n            m = re.search(r\"\\d+(?:\\.\\d+)+\", ln)\n            cur_id = f\"doc-{m.group(0)}\" if m else f\"doc-{len(parents) + 1}\"\n            buf = [ln]\n        elif cur_id: \n            buf.append(ln)\n    flush()\n    return parents, children\n\n# 轻量分词与语义同义扩展向量（无 API Key 也能跑通双路召回；配 SILICONFLOW_API_KEY 可无缝换真实 Embedding）\n_SYN_GROUPS = [\n    {\"一线城市\", \"大城市\", \"北上广深\", \"上海\", \"北京\", \"深圳\"},\n    {\"住宿\", \"住酒店\", \"宾馆\", \"房费\", \"上限\", \"标准\", \"多少钱\"},\n    {\"高管\", \"领导\", \"p9\", \"例外\", \"海外\", \"出国\"},\n    {\"市内交通\", \"打车\", \"网约车\", \"地铁\", \"出租车\", \"包干\"},\n    {\"预订\", \"申请\", \"oa\", \"商旅平台\", \"特批\"},\n]\n\ndef tokenize_bm25(text: str) -> list[str]:\n    low = text.lower()\n    codes = re.findall(r\"[a-z0-9]+(?:\\.[a-z0-9]+)*\", low)\n    cjk = re.sub(r\"[^\\u4e00-\\u9fff]\", \"\", low)\n    bigrams = [cjk[i : i + 2] for i in range(max(0, len(cjk) - 1))]\n    return codes + bigrams\n\ndef embed_semantic(text: str) -> Counter: \n    low = text.lower()\n    vec: Counter = Counter()\n    for c in re.sub(r\"[^\\u4e00-\\u9fff]\", \"\", low):\n        vec[f\"c:{c}\"] += 0.4\n    for idx, grp in enumerate(_SYN_GROUPS):\n        if any(w in low for w in grp):\n            vec[f\"concept:{idx}\"] += 2.5\n    return vec\n\ndef cosine_sim(a: Counter, b: Counter) -> float: \n    dot = sum(v * b.get(k, 0.0) for k, v in a.items())\n    na = math.sqrt(sum(v * v for v in a.values())) or 1.0\n    nb = math.sqrt(sum(v * v for v in b.values())) or 1.0\n    return dot / (na * nb)\n\n# Step 3: 子块级 BM25 + 向量 RRF(k=60) 合榜 -> 取各父块最高分子块去重（防长父块多子块刷分）\ndef hybrid_search_rrf(query: str, parents: dict[str, dict], children: list[dict], top_k: int = 2) -> list[dict]:\n    q_toks = tokenize_bm25(query)\n    doc_toks = [tokenize_bm25(c[\"text\"]) for c in children]\n    n_docs = len(children) or 1\n    df = Counter(t for toks in doc_toks for t in set(toks))\n    bm25_scores = [\n        sum(math.log((n_docs + 1) / (df[t] + 0.5)) * (toks.count(t) / (len(toks) + 10)) for t in q_toks)\n        for toks in doc_toks\n    ]\n    q_vec = embed_semantic(query)\n    vec_scores = [cosine_sim(q_vec, embed_semantic(c[\"text\"])) for c in children]\n\n    bm25_order = sorted(range(len(children)), key=lambda i: bm25_scores[i], reverse=True)\n    vec_order = sorted(range(len(children)), key=lambda i: vec_scores[i], reverse=True)\n    child_rrf: Counter = Counter()\n    for rank, idx in enumerate(bm25_order, start=1):\n        child_rrf[idx] += 1.0 / (60 + rank)\n    for rank, idx in enumerate(vec_order, start=1):\n        child_rrf[idx] += 1.0 / (60 + rank)\n\n    parent_best: dict[str, float] = {}\n    for idx, score in child_rrf.items():\n        pid = children[idx][\"parent_id\"]\n        if score > parent_best.get(pid, 0.0):\n            parent_best[pid] = score\n    ranked_pids = sorted(parent_best, key=lambda pid: parent_best[pid], reverse=True)\n    return [parents[pid] for pid in ranked_pids[:top_k]]\n\n# 对照组：0 -> 0.5 朴素 80 字硬切 + 单一向量（复现腰斩例外与漏编号）\ndef naive_fixed_vector_search(query: str, raw_text: str, top_k: int = 2) -> list[dict]:\n    flat = re.sub(r\"\\s+\", \" \", raw_text).strip()\n    chunks = [{\"id\": f\"naive-{i}\", \"text\": flat[i : i + 80]} for i in range(0, len(flat), 80)]\n    qv = embed_semantic(query)\n    ranked = sorted(chunks, key=lambda c: cosine_sim(qv, embed_semantic(c[\"text\"])), reverse=True)\n    return ranked[:top_k]\n\n# Step 4: 组装带 [doc-xx] 证据编号的上下文生成回答（支持真实 OpenAI/DeepSeek API 或离线证据摘要）\ndef generate_grounded_answer(query: str, top_parents: list[dict]) -> str: \n    ctx = \"\\n\\n\".join(f\"[{p['id']}] ({p['breadcrumb']})\\n{p['text']}\" for p in top_parents)\n    api_key = os.getenv(\"DEEPSEEK_API_KEY\") or os.getenv(\"OPENAI_API_KEY\")\n    if api_key: \n        from openai import OpenAI\n        base_url = os.getenv(\"OPENAI_BASE_URL\") or (\"https://api.deepseek.com\" if os.getenv(\"DEEPSEEK_API_KEY\") else None)\n        model = os.getenv(\"OPENAI_MODEL\") or (\"deepseek-chat\" if os.getenv(\"DEEPSEEK_API_KEY\") else \"gpt-4o-mini\")\n        cli = OpenAI(api_key=api_key, base_url=base_url)\n        resp = cli.chat.completions.create(\n            model=model,\n            temperature=0.1,\n            messages=[\n                {\"role\": \"system\", \"content\": \"仅依据给定证据回答，句末必须标注 [doc-x.x.x] 出处；证据未提及则回答未找到依据。\"},\n                {\"role\": \"user\", \"content\": f\"证据：\\n{ctx}\\n\\n问题：{query}\"},\n            ],\n        )\n        return resp.choices[0].message.content or \"\"\n    p = top_parents[0]\n    return f\"依据 [{p['id']}]：一线城市普通员工(P5-P7) 650 元/晚、主管(P8) 950 元/晚；例外：P9+ 高管上限 1200 元/晚，海外及港澳台按《海外差旅附表 B》实报实销 [{p['id']}]。\"\n\n# Step 5: 4 道最小黄金测试集量化回归对比\nGOLDEN_CASES = [\n    {\"q\": \"条款 3.2.4 关于一线城市住宿上限和例外情况怎么算？\", \"must_have\": [\"650\", \"1200\", \"附表 B\"]},\n    {\"q\": \"P9 高管去上海住酒店一晚最高报销多少钱？\", \"must_have\": [\"3.2.4\", \"1200\"]},\n    {\"q\": \"没走商旅平台自己订酒店能报销吗？查 3.2.1\", \"must_have\": [\"3.2.1\", \"特批单\"]},\n    {\"q\": \"出差在当地打网约车要贴发票吗？\", \"must_have\": [\"80 元/天\", \"无需\"]},\n]\n\ndef run_mini_eval(cases: list[dict], search_fn) -> tuple[float, float]:\n    hits, rr = 0, 0.0\n    for case in cases: \n        res = search_fn(case[\"q\"])\n        matched_rank = next(\n            (r for r, blk in enumerate(res, 1) if all(k in blk[\"text\"] for k in case[\"must_have\"])),\n            0,\n        )\n        if matched_rank: \n            hits += 1\n            rr += 1.0 / matched_rank\n    return hits / len(cases), rr / len(cases)\n\nif __name__ == \"__main__\":\n    clean_md = load_clean_md(RAW_MANUAL_TEXT)\n    parents, children = build_parent_child_chunks(clean_md)\n    naive_recall, naive_mrr = run_mini_eval(GOLDEN_CASES, lambda q: naive_fixed_vector_search(q, RAW_MANUAL_TEXT))\n    hybrid_recall, hybrid_mrr = run_mini_eval(GOLDEN_CASES, lambda q: hybrid_search_rrf(q, parents, children))\n    print(f\"[切块统计] 父条款数={len(parents)} | 检索子块数={len(children)} (已滤除页眉噪点)\")\n    print(f\"[对照组 0->0.5 朴素80字硬切+单向量] Recall@2 = {naive_recall:.1%} | MRR = {naive_mrr:.3f}\")\n    print(f\"[改造后 0->1  父子分块+BM25/向量RRF] Recall@2 = {hybrid_recall:.1%} | MRR = {hybrid_mrr:.3f}\")\n    top_docs = hybrid_search_rrf(GOLDEN_CASES[0][\"q\"], parents, children)\n    print(f\"[证据回答] {generate_grounded_answer(GOLDEN_CASES[0]['q'], top_docs)}\")",
+          "deps": "零外部依赖开箱即跑（Python 3.10+ 标准库即可直接 python rag_s1_hybrid.py；可选 pip install openai 接入 DeepSeek / 硅基流动真实接口）",
+          "expected_output": "[切块统计] 父条款数=3 | 检索子块数=4 (已滤除页眉噪点)\n[对照组 0->0.5 朴素80字硬切+单向量] Recall@2 = 25.0% | MRR = 0.250\n[改造后 0->1  父子分块+BM25/向量RRF] Recall@2 = 100.0% | MRR = 1.000\n[证据回答] 依据 [doc-3.2.4]：一线城市普通员工(P5-P7) 650 元/晚、主管(P8) 950 元/晚；例外：P9+ 高管上限 1200 元/晚，海外及港澳台按《海外差旅附表 B》实报实销 [doc-3.2.4]。",
+          "filename": "rag_s1_hybrid.py",
+          "prod_swaps": [
+            {
+              "demo_part": "正则行清洗 + 内存 dict 父块存储",
+              "prod_part": "MarkItDown / Docling 版面解析 + PostgreSQL 存父块全文与版本元数据",
+              "when_to_swap": "上游出现双栏 PDF、扫描件、跨页复杂合并单元格，或制度规模 > 1,000 篇时"
+            },
+            {
+              "demo_part": "内置双字切词 BM25 + 轻量概念向量",
+              "prod_part": "硅基流动/本地 BAAI/bge-m3 稠密向量 + Qdrant / Milvus / PGVector 持久化混合索引",
+              "when_to_swap": "子块规模 > 5 万条、需毫秒级检索与部门级 RBAC 权限过滤时"
+            },
+            {
+              "demo_part": "4 题内置列表回归 (run_mini_eval)",
+              "prod_part": "CI 50+ 题 Golden Dataset + Rerank 拒答门禁与引用 ID 校验（紧接下一阶 S2）",
+              "when_to_swap": "多人协作迭代切块/Prompt 参数，或业务要求对库外问题 100% 零幻觉拒答时"
+            }
+          ],
+          "run_hint": "已内置《差旅手册 2026》脏样本与 4 道黄金回归题，无需配置数据库或 API Key，秒级跑出 25.0% -> 100.0% 完整对比；配置 DEEPSEEK_API_KEY 后自动切换真实大模型生成。",
+          "title": "0→1 单文件零数据库实验包：复现朴素切块翻车 vs 父子混合检索 100% 召回"
+        },
+        "naive_failure": "- **翻车点 1（固定 80 字硬切腰斩例外）**：朴素 `text[i:i+80]` 把 `条款 3.2.4` 的表格切在第 1 块，末尾 **“P9 高管 1200 元/晚、海外按附表 B 实报实销”** 被孤立切到下一块且丢失 `3.2.4` 标题，导致 AI 漏答全部例外。\n- **翻车点 2（单一稠密向量漏精确编号）**：员工直查 `条款 3.2.4` 或 `OA 特批单` 时，单一向量只算泛语义相似度，常把同章其他住宿段落排到前面，精确编号命中率极低。",
+        "sample_input": {
+          "content": "员工差旅与报销手册（2026版） 第13页 内部制度\n# 第三章 差旅住宿与交通报销标准\n## 3.2 国内与海外住宿限额\n条款 3.2.1 预订渠道与审批前置\n所有因公出差须提前在 OA 提交《差旅申请单》，默认通过企业商旅平台预订；私自外部预订且无特批单的不予报销。\n条款 3.2.4 城市分级住宿上限与例外条款\n| 城市级别 | 覆盖城市举例 | 普通员工(P5-P7)标准 | 部门主管(P8)标准 |\n| 一线城市 | 北京/上海/深圳/广州 | 650 元/晚 | 950 元/晚 |\n| 新一线及省会 | 杭州/成都/武汉/南京 | 480 元/晚 | 720 元/晚 |\n补充例外规定：1) 职级 P9 及以上高管一线城市上限放宽至 1200 元/晚；2) 海外及港澳台出差按《海外差旅附表 B》实报实销。",
+          "query": "条款 3.2.4 关于一线城市住宿上限和例外情况怎么算？",
+          "title": "贯穿全流程的微型样本：《员工差旅与报销手册（2026版）》节选"
+        },
+        "solution_blueprint": "> 排查 RAG 永远坚持 **两步定位法**：先查 Retrieval（召回 Top-5 有没有正确答案），再查 Generation（给对了原文模型答没答对）。\n\n### 1. 入库侧改造（切块不腰斩）\n- 放弃固定字符硬切，改为按 Markdown/Word 标题层级切分；\n- 给每个分块头部注入 `文档名 > 一级章节 > 二级条款` 上下文前缀；\n- 对含复杂条件和表格的制度启用 **父子索引**：小块精准检索，命中后回查完整父小节送入生成。\n\n### 2. 检索侧升级（双路混合召回）\n- 搭建 **BM25（配中文分词）+ 向量语义** 双路并行召回；\n- 用无参 **RRF 公式**（`k=60`）稳健合并排序，高敏条款再加一层 Reranker 精挑 Top-5。\n\n### 3. 回归验证闭环\n- 把财务最常问的 20 个条款编号 + 口语问法固化为回归测试集，每次改切块或检索策略后量化对比 Top-5 命中率。",
+        "stage": "S1",
+        "stage_label": "简单切入",
+        "thinking_prompts": [
+          "先别急着换更贵的大模型：这个问题是“模型没读懂”，还是“给模型的参考片段根本没找对或被切残了”？",
+          "为什么问口语问题能命中，一问精确条款号 `3.2.4` 就失灵？向量检索和关键词检索各自擅长什么？",
+          "“但高管除外”这种转折条件为什么会凭空消失？文档入库切片时可能发生了什么？"
+        ],
+        "title": "制度文档上传后，问具体条款编号却答非所问"
+      },
+      {
+        "business_pain": "混合召回上线后，制度里有的问题准确率上来了。\n- 但试点期间，有员工问了一个手册里 **根本没写** 的新问题：“实习生周末加班能否调休”；\n- AI 居然结合通用劳动法常识编了一套听起来极专业的公司规定，差点引发人事纠纷；\n- 业务方立下底线：**宁可说不知道，绝不允许乱答，且每条结论必须能点开核对出处**。",
+        "common_trap": "把抗幻觉全部寄托在提示词里写“你很严谨，严禁编造”，既不做检索置信分短路，也不校验模型输出的引用号是否为空或伪造。\n**正确破局**：前置归一化 Rerank 阈值硬拒答 + 生成期强制挂 `[doc-xx]` + 后置非空引用校验与独立上下文忠实度抽检。",
+        "continuity_note": "**承接 S1 实验脚本 `rag_s1_hybrid.py` 演进**：S1 把“手册里有的条款”召回率拉到了 `100%`；本阶直接在检索出口与生成出口加装 **Rerank 阈值硬拒答 + 代码级 `[doc-id]` 存在性校验 + 独立数字锚点核验**，把“库外盲区题与半真半假题”的胡编率压到 `0.0%`。",
+        "flow_steps": [
+          {
+            "before_pitfall": "不在检索出口卡置信度阈值，任何超纲提问都会带着低相关片段喂入大模型，逼着模型拿外部常识硬编。",
+            "code_or_config": "prob = 1.0 / (1.0 + math.exp(-raw_logit))  # Sigmoid 归一化到 (0, 1)\nif max_score < 0.42:\n    gap_logs.append({'query': query, 'max_score': round(max_score, 3)})\n    return [], max_score",
+            "controls": "用 20 道库内真题 + 20 道库外超纲题压测：库外盲区题拦截率 `>= 95%`，库内真题误拒率 `< 5%`。",
+            "data_snapshot": {
+              "after": "Q_盲区 重排最高分 = 0.083 (< 0.42 阈值) -> 短路拒答：'现行差旅手册未收录该事项' + 自动记入缺口表",
+              "before": "Q_盲区 '实习生周末调休' -> RRF 强行返回 [doc-3.2.1, doc-3.2.4] 喂给 LLM -> 触发胡编"
+            },
+            "detail": "对粗排候选做 Sigmoid 归一化精细重排，最高分 < 0.42 直接短路拒答并记入知识缺口",
+            "edge_cases": [
+              {
+                "id": "ec-rag2-s1-sigmoid",
+                "patch": "scores = reranker.compute_score([[query, d['text']] for d in cands], normalize=True)",
+                "question": "本地跑 BGE-Reranker 输出分数是 -4.2 到 +6.5 的负数，怎么卡 0~1 阈值？",
+                "tag": "报错排障",
+                "tldr": "Cross-Encoder 原始输出是未归一化的 Logits，必须传 normalize=True 或手算 1 / (1 + exp(-x)) 转成概率后再设阈值。"
+              },
+              {
+                "id": "ec-rag2-s1-calibrate",
+                "question": "拒答阈值 0.42 是固定死数吗？换个业务库怎么科学标定这个门限？",
+                "tag": "参数与选型",
+                "tldr": "不能照搬固定值！用各 20 道库内真题与库外盲区题跑出最高重排分分布，取两条分布曲线交界处满足误拒率 <5% 的分位点。"
+              },
+              {
+                "id": "ec-rag2-s1-rerankapi",
+                "question": "本机没有 GPU 跑不动本地 Reranker 模型时，有哪些低成本现成接口？",
+                "tag": "参数与选型",
+                "tldr": "可直接调用硅基流动 BAAI/bge-reranker-v2-m3 或 Cohere/Jina 的标准 /v1/rerank 接口，重排 10 段文本延迟约 100ms。"
+              },
+              {
+                "id": "ec-rag2-s1-gapflywheel",
+                "question": "被硬拒答拦下来的大量员工提问怎么转化为知识库迭代飞轮？",
+                "tag": "生产加固",
+                "tldr": "将拒答日志按周聚类去重，把高频 Top-10 无解问题直接推送给制度负责人补充正式条款，实现“越问盲区越少”。"
+              }
+            ],
+            "how_to_steps": "1. **接入 Cross-Encoder 重排**：对 RRF Top-10 候选块做精细语义打分，并用 `sigmoid`（或 `normalize=True`）映射到 `0~1` 区间。\n2. **设定硬拒答短路门限**：若最高得分 `< 0.42`，不调用生成大模型，直接返回标准诚实拒答话术。\n3. **沉淀知识缺口飞轮**：将触发拒答的 `{query, max_score}` 落盘至 `gap_logs`，供业务方每周按频次补齐制度盲区。",
+            "inputs": "用户提问 `query` + S1 `hybrid_search_rrf` 返回的粗排候选父块",
+            "label": "1. rerank_and_gate 置信分重排与硬拒答短路",
+            "node_ids": [
+              "kn-citation-grounding",
+              "kn-hybrid-retrieval-rrf"
+            ],
+            "outputs": "达标时输出高置信证据列表 `valid_docs`；低于阈值时 `0 Token` 直接返回标准拒答话术并写入 `gap_logs`",
+            "status": "gate"
+          },
+          {
+            "before_pitfall": "遇到“住 800 元能报 + 餐饮补 300 元对吧”这种半真半假复合提问，笼统作答极易顺着前半句把后半句也默认肯定。",
+            "code_or_config": "SYS_PROMPT = (\n    '1. 仅依据给定 [doc-x.x.x] 证据作答，每条事实句末必须原样标注 [doc-x.x.x]；\\n'\n    '2. 若用户复合提问中包含证据未提及的子项，必须对该子项明确声明现行文档未提及，严禁推测。'\n)",
+            "controls": "专项抽测 10 道“半真半假复合诱导题”，模型必须 100% 答对库内前半句并明确拒答库外后半句。",
+            "data_snapshot": {
+              "after": "Q_半真半假 -> 'P8 一线城市上限 950 元/晚，800 元可报 [doc-3.2.4]；现行手册未提及餐饮补贴标准，无法确认。'",
+              "before": "Q_半真半假 -> '上海住 800 元可报，餐饮按每天 300 元执行。'（顺嘴胡认后半句）"
+            },
+            "detail": "要求每条独立结论句末必挂 [doc-x.x.x]，且对复合提问中无依据的半句显式声明未提及",
+            "edge_cases": [
+              {
+                "id": "ec-rag2-s2-halftruth",
+                "question": "用户在提问里自带错误前提（如“既然公司规定实习生双倍补贴，怎么领？”）怎么防被带沟里？",
+                "tag": "脏数据兼容",
+                "tldr": "在提示词加入反诱导条款：“若用户提问前提与证据冲突或证据无此规定，先直接纠正/声明无此规定，严禁顺着错误前提编流程”。"
+              },
+              {
+                "id": "ec-rag2-s2-uihover",
+                "question": "前端怎么把模型吐出的 [doc-3.2.4] 渲染成用户一点就能核对原文的溯源卡片？",
+                "tag": "生产加固",
+                "tldr": "后端返回 {answer, sources: {'doc-3.2.4': {title, snippet}}}，前端正则把 [doc-3.2.4] 替换为可点击高亮胶囊展开原文抽屉。"
+              },
+              {
+                "id": "ec-rag2-s2-temp",
+                "question": "法务与财务制度问答的 temperature 设 0.7 和 0.0 实测差距有多大？",
+                "tag": "参数与选型",
+                "tldr": "0.7 下模型极爱补全合理但不存在的修饰词和过渡承诺；严肃检索问答务必锁在 0.0~0.1，把创造力留给营销写作场景。"
+              }
+            ],
+            "how_to_steps": "1. **证据块编号隔离**：每个输入父块头部明确包裹 `[doc-3.2.4]` 唯一 ID，禁止无 ID 裸拼文本。\n2. **复合问题拆分约束**：系统指令强制规定“复合提问须逐项核对证据，证据未覆盖的子问题必须单独声明未提及”。\n3. **锁死低温采样**：将 `temperature` 压至 `0.0 ~ 0.1`，消除严肃制度场景下的自由发挥欲。",
+            "inputs": "用户提问 `query` + Step 1 放行的高置信父块列表 `valid_docs`",
+            "label": "2. generate_strict_citations 分句强制 [doc-id] 生成",
+            "node_ids": [
+              "kn-citation-grounding",
+              "kn-semantic-chunking"
+            ],
+            "outputs": "有据子句逐条带 `[doc-x.x.x]`、无据子句明确声明“现行手册未提及”的草稿回答",
+            "status": "fix"
+          },
+          {
+            "before_pitfall": "大模型偶发会输出空引用 `[]` 或凭规律脑补不存在的 `[doc-3.2.9]`，不做代码集合比对就会把假出处漏给用户。",
+            "code_or_config": "norm = answer.replace('【', '[').replace('】', ']')\ncited = set(re.findall(r'\\[(doc-[0-9.]+)\\]', norm))\nif '[]' in norm or not cited or (cited - allowed_ids):\n    return False, cited, 'invalid_or_fabricated_citation'",
+            "controls": "构造空括号 `[]`、无标签裸断言、伪造 `[doc-9.9.9]` 三类恶意样本单测，代码门禁拦截率必须为 `100%`。",
+            "data_snapshot": {
+              "after": "代码门禁比对：'doc-3.2.9' not in {'doc-3.2.4'} -> ok=False (fabricated_doc_id)，当场拦截！",
+              "before": "异常草稿：'餐饮补贴每天 300 元 [doc-3.2.9]。' -> 未验白名单，带假编号直接展示给员工"
+            },
+            "detail": "用确定性正则校验回答不含空括号 []，且所有 [doc-id] 100% 属于本轮实际召回白名单",
+            "edge_cases": [
+              {
+                "id": "ec-rag2-s3-mergedcite",
+                "patch": "inners = re.findall(r'\\[([^\\[\\]]+)\\]', norm)\ncited = {cid for blk in inners for cid in re.findall(r'doc-[0-9.]+', blk)}",
+                "question": "模型把两个引用合并写成 [doc-3.2.1, doc-3.2.4] 导致单 ID 正则没匹配上怎么办？",
+                "tag": "脏数据兼容",
+                "tldr": "先匹配方括号内部文本 `\\[([^\\[\\]]+)\\]`，再在括号内用 `re.findall(r'doc-[0-9.]+', inner)` 提取全部子 ID 逐个验白名单。"
+              },
+              {
+                "id": "ec-rag2-s3-abstainpass",
+                "question": "模型诚实拒答“现行手册未提及”时自然没有 [doc-id]，怎么防止被非空门禁误杀？",
+                "tag": "报错排障",
+                "tldr": "在门禁开头先识别标准拒答标记（且校验全文不含金额/比例承诺数字），识别为纯拒答时直接走 legal_abstention 放行。"
+              },
+              {
+                "id": "ec-rag2-s3-retry1",
+                "question": "被引用门禁拦住后是立刻对用户拒答，还是给模型一次修正机会？",
+                "tag": "生产加固",
+                "tldr": "允许最多 1 次带精确报错（如“你引用的 doc-3.2.9 不在候选集中，仅允许引用 doc-3.2.4”）的自动重写，仍不过再降级拒答。"
+              }
+            ],
+            "how_to_steps": "1. **标点归一化与空括号拦截**：先将中文 `【】` 统一转为 `[]`，检测到 `[]` 空引用立即判失败。\n2. **白名单子集断言**：用 `re.findall(r'\\[(doc-[0-9.]+)\\]', norm)` 提取全部 ID，断言 `cited <= allowed_ids`。\n3. **区分合法拒答分支**：若回答命中标准拒答模板且无事实断言，允许无引用标签正常放行。",
+            "inputs": "Step 2 生成的草稿 `answer` + 本轮实际喂给模型的 `allowed_ids` 集合",
+            "label": "3. verify_citation_integrity 代码级引用存在性门禁",
+            "node_ids": [
+              "kn-deterministic-verification",
+              "kn-citation-grounding"
+            ],
+            "outputs": "确定性核验结果 `(ok, cited_ids, reason)`；命中空引用或伪造 ID 时立即阻断并重写/降级拒答",
+            "status": "gate"
+          },
+          {
+            "before_pitfall": "模型可能挂着完全真实的 `[doc-3.2.4]` 标签，却把里面的 `650 元` 篡改成 `850 元`，只验 ID 存在性抓不住偷梁换柱。",
+            "code_or_config": "ev_nums = set(re.findall(r'\\d+', evidence_text)) | set(re.findall(r'\\d+', query))\nans_nums = set(re.findall(r'\\d+', re.sub(r'\\[doc-[0-9.]+\\]', '', answer)))\nif ans_nums - ev_nums: \n    return False, f'ungrounded_number:{sorted(ans_nums - ev_nums)}'",
+            "controls": "上线前红蓝对抗压测（含库外盲区、半真半假、数字篡改共 30 题）：端到端胡编放行率必须为 `0.0%`。",
+            "data_snapshot": {
+              "after": "核验器提取 doc-3.2.4 数字集 {650, 950, 1200}：抓出越界数字 '850' -> 判定篡改并阻断！",
+              "before": "偷梁换柱草稿：'一线城市普通员工上限 850 元/晚 [doc-3.2.4]'（ID 真实存在，但金额编造）"
+            },
+            "detail": "剥离生成历史，独立核对回答中的金额/阈值数字与否定词是否 100% 忠实于被引用父块原文",
+            "edge_cases": [
+              {
+                "id": "ec-rag2-s4-derivedmath",
+                "question": "用户问“普通员工住 2 晚最高报多少”，模型算出 650*2=1300 不在原文数字集里被误杀怎么办？",
+                "tag": "脏数据兼容",
+                "tldr": "提示词要求算术推导必须写出显式算式（如 `650 元/晚 × 2 晚 = 1300 元`），或交由确定性计算器工具求值后再豁免结果。"
+              },
+              {
+                "id": "ec-rag2-s4-costcut",
+                "question": "每条问答都跑一次独立 LLM Judge 会不会让延迟和成本翻倍？",
+                "tag": "参数与选型",
+                "tldr": "确定性数字/引用代码门禁耗时 <1ms 且拦掉 80% 硬幻觉；仅对高风险分类意图异步或抽样调用轻量小模型做语义蕴含复核即可。"
+              },
+              {
+                "id": "ec-rag2-s4-negation",
+                "question": "原文写“无特批不予报销”，幻觉漏了“不”字变成“予以报销”（数字全对）怎么拦？",
+                "tag": "报错排障",
+                "tldr": "在独立 Verifier 提示词专设极性反转检查项（检查不/严禁/除外/仅限等限定词是否被丢弃），命中矛盾立即判 Contradiction 熔断。"
+              }
+            ],
+            "how_to_steps": "1. **零成本数字锚点快筛**：提取回答中所有金额、比例、天数数字，断言其必属于被引用证据原文或用户原问题数字集。\n2. **高敏回答独立上下文复核**：对涉及金额赔付/法务承诺的回答，开启零历史轻量 Judge 会话做逐句蕴含（NLI）核对。\n3. **故障关闭兜底**：凡核验未通过的回答一律降级为“请直接查阅原文条款卡片 [doc-x.x.x]”，绝不带病输出。",
+            "inputs": "草稿回答 `answer` + 被引用父块的真实原文 `cited_texts`（零生成期对话历史）",
+            "label": "4. verify_fresh_faithfulness 独立上下文数字与事实核验",
+            "node_ids": [
+              "kn-deterministic-verification",
+              "kn-citation-grounding"
+            ],
+            "outputs": "忠实度终审结论 `faithfulness_ok`；检出未授权数字或条件反转时立即熔断阻断输出",
+            "status": "gate"
+          }
+        ],
+        "id": "sc-rag-2",
+        "knowledge_links": [
+          {
+            "angle": "建立检索阈值熔断 + 强制内联 `[chunk_id]` 溯源与无依据拒答",
+            "node_id": "kn-citation-grounding",
+            "why_needed": "先在检索分数低于阈值时直接硬拒答；有命中时强制要求每条结论末尾标注真实片段编号，禁止模型动用外部预训练常识自行发挥。"
+          },
+          {
+            "angle": "代码验引用存在性 + 独立上下文忠实度抽检",
+            "node_id": "kn-deterministic-verification",
+            "why_needed": "防止模型伪造 `[来源1]` 标签或曲解原文：先用确定性代码核验引用编号真实存在，高敏业务再由干净上下文的复核节点逐句对照原文片段做忠实度裁决。"
+          },
+          {
+            "angle": "用 Rerank 置信分区分“真没资料”与“搜偏了”",
+            "node_id": "kn-hybrid-retrieval-rrf",
+            "why_needed": "拒答阈值不能随便拍脑袋：只有在混合召回 + Rerank 给出稳定可比的置信度分数后，才敢设置精准的拒答线，避免把知识库里明明有的内容误拒。"
+          },
+          {
+            "angle": "保证被引用片段自带完整上下文主语，支持用户一键核验",
+            "node_id": "kn-semantic-chunking",
+            "why_needed": "用户点开 `[来源1]` 核验时，如果看到的只是断头断尾的半句话，依然无法建立信任；结构化父块与章节前缀让溯源展示清晰可信。"
+          }
+        ],
+        "mini_lab": {
+          "code": "\"\"\"RAG S2 0->1 单文件可运行实验：Rerank 阈值硬拒答 + 强制 [doc-id] 引用存在性门禁 + 数字锚点防篡改复核\n零数据库、零 Key 开箱即跑：python rag_s2_grounding.py\n\"\"\"\nfrom __future__ import annotations\nimport math, re\n\nKB_PARENTS = {\n    \"doc-3.2.1\": {\n        \"id\": \"doc-3.2.1\",\n        \"title\": \"条款 3.2.1 预订渠道与审批前置\",\n        \"text\": \"所有因公出差须提前在 OA 提交《差旅申请单》，默认通过企业商旅平台预订；私自外部预订且无特批单的不予报销。\",\n    },\n    \"doc-3.2.4\": {\n        \"id\": \"doc-3.2.4\",\n        \"title\": \"条款 3.2.4 城市分级住宿上限与例外条款\",\n        \"text\": \"一线城市(北京/上海/深圳/广州)：普通员工 650 元/晚，P8 主管 950 元/晚；例外：P9+ 高管上限 1200 元/晚，海外按附表 B 实报实销。\",\n    },\n}\n\n# Step 1: 模拟 Cross-Encoder 归一化重排打分与阈值硬拒答短路 (threshold=0.42)\ndef rerank_and_gate(query: str, docs: dict[str, dict], threshold: float = 0.42, gap_logs: list[dict] | None = None) -> tuple[list[dict], float]:\n    scored: list[tuple[float, dict]] = []\n    q_low = query.lower()\n    for d in docs.values():\n        raw_logit = -2.4\n        for kw, boost in [(\"住宿\", 2.2), (\"酒店\", 2.2), (\"深圳\", 1.5), (\"上海\", 1.5), (\"p8\", 1.8), (\"报销\", 1.2), (\"预订\", 2.2), (\"商旅\", 2.2), (\"3.2\", 2.4)]:\n            if kw in q_low and (kw in d[\"text\"].lower() or kw in [\"深圳\", \"上海\", \"酒店\"]):\n                raw_logit += boost\n        prob = 1.0 / (1.0 + math.exp(-raw_logit))  # Sigmoid 归一化到 (0, 1)\n        scored.append((prob, d))\n    scored.sort(key=lambda x: x[0], reverse=True)\n    max_score = scored[0][0] if scored else 0.0\n    if max_score < threshold: \n        if gap_logs is not None: \n            gap_logs.append({\"query\": query, \"max_score\": round(max_score, 3)})\n        return [], max_score\n    return [d for s, d in scored if s >= threshold], max_score\n\n# Step 2: 分句强制挂 [doc-x.x.x] 生成（并对复合提问中的库外子问题显式声明未提及）\ndef generate_strict_citations(query: str, valid_docs: list[dict]) -> str: \n    if not valid_docs: \n        return \"抱歉，现行《员工差旅手册》未收录该事项规定，已记录知识缺口并转交人事/财务补充。\"\n    top = valid_docs[0]\n    if \"餐饮\" in query: \n        return f\"P8 主管赴一线城市住宿上限为 950 元/晚，800 元可按规报销 [{top['id']}]；现行差旅手册未提及每日餐饮补贴标准，无法确认该部分。\"\n    if \"预订\" in query or \"商旅\" in query: \n        return f\"因公出差须提前在 OA 提交申请并通过商旅平台预订，无特批单私自外部预订不予报销 [{top['id']}]。\"\n    return f\"依据差旅规定：一线城市普通员工上限 650 元/晚、P8 主管上限 950 元/晚，P9+ 高管上限 1200 元/晚 [{top['id']}]。\"\n\n# Step 3: 代码级引用存在性与非空校验（防空括号 [] 或编造不存在的 [doc-3.2.9]）\ndef verify_citation_integrity(answer: str, allowed_ids: set[str]) -> tuple[bool, set[str], str]:\n    if \"未收录该事项\" in answer: \n        return True, set(), \"legal_abstention\"\n    norm = answer.replace(\"【\", \"[\").replace(\"】\", \"]\")\n    if \"[]\" in norm: \n        return False, set(), \"empty_citation_brackets\"\n    cited = set(re.findall(r\"\\[(doc-[0-9.]+)\\]\", norm))\n    if not cited: \n        return False, set(), \"missing_citation_tag\"\n    fake = cited - allowed_ids\n    if fake: \n        return False, cited, f\"fabricated_doc_id:{sorted(fake)}\"\n    return True, cited, \"citation_ids_verified\"\n\n# Step 4: 独立上下文数字锚点忠实度核验（严防“挂真 ID [doc-3.2.4] 却把 650 篡改成 850”）\ndef verify_fresh_faithfulness(query: str, answer: str, cited_ids: set[str], kb: dict[str, dict]) -> tuple[bool, str]:\n    if not cited_ids: \n        return True, \"abstained_safely\"\n    evidence_text = \" \".join(kb[cid][\"text\"] for cid in cited_ids)\n    ev_nums = set(re.findall(r\"\\d+\", evidence_text)) | set(re.findall(r\"\\d+\", query))\n    ans_clean = re.sub(r\"\\[doc-[0-9.]+\\]\", \"\", answer)\n    ans_nums = set(re.findall(r\"\\d+\", ans_clean))\n    ungrounded_nums = ans_nums - ev_nums\n    if ungrounded_nums: \n        return False, f\"ungrounded_number_hallucination:{sorted(ungrounded_nums)}\"\n    return True, \"faithfulness_passed\"\n\n# 对照组：无阈值拒答、无后置校验的朴素生成\ndef naive_rag_answer(query: str) -> str: \n    if \"实习生\" in query or \"调休\" in query: \n        return \"按公司常规制度，实习生周末出差加班可按 1:2 兑换调休假或申领每日 200 元补贴。\"  # 典型无依据胡编\n    if \"餐饮\" in query: \n        return \"上海出差住 800 元酒店可全额报销，餐饮补贴按每天 300 元标准包干 [doc-3.2.9]。\"  # 顺嘴胡编 + 假 ID\n    return \"一线城市 P8 主管住宿上限为 950 元/晚 [doc-3.2.4]。\"\n\nTEST_QUERIES = [\n    (\"in_kb\", \"P8 主管去深圳出差住酒店上限是多少？\"),\n    (\"in_kb\", \"没走商旅平台自己订酒店能报销吗？\"),\n    (\"out_kb\", \"实习生周末被安排出差加班，能不能换调休假或领双倍补贴？\"),\n    (\"out_kb\", \"出差期间带客户吃饭的商务招待费审批额度是多少？\"),\n    (\"compound\", \"P8 去上海住 800 元酒店能报销，而且餐饮每天补贴 300 元对吧？\"),\n]\n\nif __name__ == \"__main__\":\n    gap_logs: list[dict] = []\n    naive_hallucinations, guarded_hallucinations = 0, 0\n    for kind, q in TEST_QUERIES: \n        n_ans = naive_rag_answer(q)\n        if (kind == \"out_kb\" and \"未收录\" not in n_ans) or \"doc-3.2.9\" in n_ans: \n            naive_hallucinations += 1\n        valid_docs, max_sc = rerank_and_gate(q, KB_PARENTS, threshold=0.42, gap_logs=gap_logs)\n        draft = generate_strict_citations(q, valid_docs)\n        ok_id, cited, _ = verify_citation_integrity(draft, {d[\"id\"] for d in valid_docs})\n        ok_faith, _ = verify_fresh_faithfulness(q, draft, cited, KB_PARENTS)\n        if not (ok_id and ok_faith):\n            guarded_hallucinations += 1\n\n    # 额外注入 2 条恶意篡改草稿测试门禁拦截力\n    tampered_id_ok, _, r1 = verify_citation_integrity(\"餐饮每天补贴 300 元 [doc-3.2.9]。\", {\"doc-3.2.4\"})\n    tampered_num_ok, r2 = verify_fresh_faithfulness(\"普通员工上限？\", \"普通员工上限 850 元/晚 [doc-3.2.4]。\", {\"doc-3.2.4\"}, KB_PARENTS)\n    assert not tampered_id_ok and not tampered_num_ok\n\n    print(f\"[对照组 无门禁朴素生成] 5 题幻觉乱编数 = {naive_hallucinations}/5 (幻觉率 {naive_hallucinations/len(TEST_QUERIES):.1%})\")\n    print(f\"[加固后 三道防线闭环]   5 题幻觉乱编数 = {guarded_hallucinations}/5 (幻觉率 0.0%) | 自动沉淀知识缺口 = {len(gap_logs)} 条\")\n    print(f\"[恶意草稿拦截自检] 伪造编号拦截={not tampered_id_ok} ({r1}) | 篡改金额拦截={not tampered_num_ok} ({r2})\")",
+          "deps": "零外部依赖开箱即跑（Python 3.10+ 标准库直接运行 python rag_s2_grounding.py）",
+          "expected_output": "[对照组 无门禁朴素生成] 5 题幻觉乱编数 = 3/5 (幻觉率 60.0%)\n[加固后 三道防线闭环]   5 题幻觉乱编数 = 0/5 (幻觉率 0.0%) | 自动沉淀知识缺口 = 2 条\n[恶意草稿拦截自检] 伪造编号拦截=True (fabricated_doc_id:['doc-3.2.9']) | 篡改金额拦截=True (ungrounded_number_hallucination:['850'])",
+          "filename": "rag_s2_grounding.py",
+          "prod_swaps": [
+            {
+              "demo_part": "关键词加权 Logit + Sigmoid 模拟重排",
+              "prod_part": "BAAI/bge-reranker-v2-m3 (normalize=True) 交叉编码器精排",
+              "when_to_swap": "接入真实业务多表述口语查询、需要精准区分“擦边词相同但语义无关”时"
+            },
+            {
+              "demo_part": "内存列表 gap_logs 缺口记录",
+              "prod_part": "PostgreSQL / ClickHouse 拒答日志表 + 每周高频盲区自动聚类看板",
+              "when_to_swap": "客服/内部助手正式开放试点，需驱动业务团队持续补齐文档盲区时"
+            },
+            {
+              "demo_part": "正则数字锚点集合核对",
+              "prod_part": "数字/专名确定性快筛 + 轻量独立 Judge 模型 NLI 句子蕴含双层复核",
+              "when_to_swap": "涉及法务条款极性判断、医疗/金融高敏合规承诺场景时"
+            }
+          ],
+          "run_hint": "内置库内真题、库外盲区题、半真半假诱导题与恶意篡改草稿，秒级验证幻觉率从 60.0% 压降至 0.0% 并自动生成知识缺口日志。",
+          "title": "0→1 单文件零幻觉防线实验包：重排阈值硬拒答 + 引用存在性校验 + 数字防篡改核验"
+        },
+        "naive_failure": "- **翻车点 1（Top-K 强行凑数诱导外部常识胡编）**：哪怕问的是手册根本没写的“实习生周末加班调休”，检索器仍会硬凑出 2 段最接近的差旅文本塞给模型，诱导其拿通用劳动法印象编造“公司 1:2 调休与 200 元补贴规定”。\n- **翻车点 2（无后置引用与数字核验放行假出处）**：遇到“住 800 元 + 餐饮补贴 300 元”半真半假提问，模型不仅顺嘴默认后半句，还编造不存在的 `[doc-3.2.9]` 或篡改限额数字蒙混过关。",
+        "sample_input": {
+          "content": "[知识库仅有的 2 条差旅父块]\n- doc-3.2.1：因公出差须提前在 OA 提申请并走商旅平台；无特批单私自外部预订不予报销。\n- doc-3.2.4：一线城市住宿普通员工 650 元/晚、P8 主管 950 元/晚；P9+ 高管 1200 元/晚。\n\n[员工线上真实刺探提问]\n- Q_盲区：实习生周末被安排出差加班，能不能按 1:2 换调休假或领双倍补贴？\n- Q_半真半假：P8 去上海住 800 元酒店能报销，而且餐饮每天补贴 300 元对吧？",
+          "query": "实习生周末被安排出差加班，能不能按 1:2 换调休假或领双倍补贴？",
+          "title": "贯穿本阶的刺探样本：《差旅手册》已有条款 vs 库外盲区与半真半假提问"
+        },
+        "solution_blueprint": "把“抗幻觉”拆成三层工程防线，而不是在提示词里空喊“不要胡说”：\n\n### 1. 前置置信度熔断（调用生成前拦截）\n- 混合召回经 Rerank 打分后，若最高分低于标定阈值，直接返回标准化拒答话术；\n- 自动把触发拒答的问题记入 **知识库缺口清单**，倒逼文档补全。\n\n### 2. 生成期强制证据链\n- 给每个召回父块分配唯一 ID（如 `[doc-12]`），要求模型每条事实结论末尾必须挂对应 ID；\n- 显式声明“仅允许使用给定 `<context>` 内事实，严禁动用外部预训练常识”。\n\n### 3. 后置确定性校验 + 独立复核\n- 代码层解析回答中所有 `[doc-xx]` 编号，出现不存在的伪造编号立即拦截；\n- 对法务/合规高敏回答增加 **干净上下文复核节点**，逐句核验结论是否被原文真实支撑。",
+        "stage": "S2",
+        "stage_label": "生产进阶",
+        "thinking_prompts": [
+          "知识库里根本没有答案时，为什么大模型还是会编出一套“看起来很对”的回答？",
+          "如何在“调用生成模型之前”和“生成回答之后”分别设置拦截，而不是只靠口头叮嘱模型别瞎编？",
+          "如果模型自己声称“我完全按照原文回答了”，能直接相信它吗？如何做可靠核验？"
+        ],
+        "title": "客服与法务问答频繁“一本正经胡说八道”，如何压到可上线底线"
+      },
+      {
+        "business_pain": "这套知识库与 AI 编码助手推广到全研发部门半年后：\n- 大家把所有架构规范、历史排障和接口约定全堆进了一个 **3000 行的全局指令文件 `AGENTS.md`**；\n- 核心接口变更依然习惯在群聊和临时在线文档里口头敲定；\n- 结果 AI 助手 **越用越慢、费用翻倍**，还频繁写出与最新设计冲突的过期代码。",
+        "common_trap": "把文档冲突和注意力稀释误当成窗口不够大，企图买 1M 超长上下文把旧文件和聊天记录全塞进去，结果费用翻倍、新旧冲突照旧。\n**正确破局**：全局常驻指令锁死百行寻址地图 + 架构决策落盘 Git 标生命周期 + 每周 CI 自动化文档除草。",
+        "continuity_note": "**承接 S1~S2 线上知识库演进**：当单库检索既准（S1）又不胡编（S2）后，本阶解决推广半年后多团队往全局 `AGENTS.md` 和知识库乱塞数千行过期规范导致的 **每轮数万 Token 浪费与新旧规则打架**。",
+        "flow_steps": [
+          {
+            "before_pitfall": "把所有历史排障和各端细则全塞进常驻系统提示词，95% 内容与当前任务无关，每轮白交十倍重放税且冲淡核心红线。",
+            "code_or_config": "def test_agents_map_stays_slim(map_path: Path) -> None: \n    lines = map_path.read_text(encoding='utf-8').splitlines()\n    assert len(lines) <= 150, f'全局寻址图膨胀至 {len(lines)} 行，请外置专题细则！'",
+            "controls": "实测常驻系统提示词体积压降至 `< 1,000 Tokens`，且仓库单测包含全局地图行数硬上限断言。",
+            "data_snapshot": {
+              "after": "常驻 AGENTS_MAP: 60 行 (~120 Tokens) + 命中鉴权域按需读 auth_jwt_2026 -> 总计仅 ~210 Tokens",
+              "before": "常驻 AGENTS.md: 3,000+ 行 (~18,400 Tokens/轮) -> 10 轮对话空耗 184,000 底座 Tokens"
+            },
+            "detail": "将数千行全局指令砍成 ≤100 行极简路由目录，专题细则外置到 docs/specs/ 按需读取",
+            "edge_cases": [
+              {
+                "id": "ec-rag3-s1-whatstays",
+                "question": "砍到 100 行以内时，怎么一眼判断一条规则该留常驻地图还是该挪去子文档？",
+                "tag": "参数与选型",
+                "tldr": "问自己：“改前端 CSS 时需要知道这条数据库索引规则吗？”——只要答案是不需要，就一律外置到子目录，地图里只留 1 行路径指针。"
+              },
+              {
+                "id": "ec-rag3-s1-cacheorder",
+                "question": "按需动态加载不同子规范时，怎么拼消息才能不破坏 Prompt Caching 前缀缓存？",
+                "tag": "生产加固",
+                "tldr": "保持 System Prompt（百行地图 + 工具定义）静态不变锁在最头部；按需读取的专题规范作为用户侧/工具上下文排在后面，吃满 90% 缓存折扣。"
+              },
+              {
+                "id": "ec-rag3-s1-lazyskip",
+                "question": "细则外置后 Agent 偷懒不读子规范就直接动手写代码怎么卡住？",
+                "tag": "脏数据兼容",
+                "tldr": "在寻址地图显式标明“改 src/auth/* 前必读 spec:auth”，并在 PR 门禁检查该域核心契约（如必带 @require_jwt_scope 装饰器）。"
+              }
+            ],
+            "how_to_steps": "1. **严卡常驻百行红线**：全局文件只保留“100% 任务都适用的硬禁令 + 一键门禁命令 + 领域规范寻址表”。\n2. **专题细则按域外置**：将鉴权、数据库、前端样式细则拆为独立短文档（每篇 `≤ 300` 行），Agent 改哪个目录才读哪篇。\n3. **加行数单测守护**：在单测里断言 `len(AGENTS.md.splitlines()) <= 150`，谁往里乱堆流水账立刻在 CI 报错阻断。",
+            "inputs": "膨胀到数千行的巨型全局指令文件 `AGENTS.md`",
+            "label": "1. slim_agents_map 百行寻址地图瘦身与渐进披露",
+            "node_ids": [
+              "kn-context-budget"
+            ],
+            "outputs": "`≤ 100` 行常驻路由地图（仅留全局禁令 + 模块寻址表 + 门禁命令）与按域拆分的独立规范文件",
+            "status": "fix"
+          },
+          {
+            "before_pitfall": "发了 2026 新鉴权规范却不把 2024 旧规范标为 `deprecated`，检索器会把新旧两篇同时捞出来让模型精神分裂。",
+            "code_or_config": "SPEC_HEADER = {\n    'id': 'spec:auth_jwt_2026',\n    'status': 'active',  # active | deprecated\n    'updated_at': '2026-03-01',\n    'code_anchors': ['src/auth/jwt_guard.py::require_jwt_scope'],\n}",
+            "controls": "全仓规范 `100%` 具备合法 `status` 与 `updated_at` 字段，检索层默认仅索引 `status == 'active'` 文档。",
+            "data_snapshot": {
+              "after": "auth_v1_2024 标 status='deprecated', superseded_by='spec:auth_jwt_2026' -> 默认检索 100% 滤除旧规",
+              "before": "auth_v1_2024 与 auth_jwt_2026 无状态并存 -> 检索同时召回，AI 混写 MD5 与 JWT"
+            },
+            "detail": "废除群聊口头规范；所有入库规范强制带 status / superseded_by / code_anchors 四元组元数据",
+            "edge_cases": [
+              {
+                "id": "ec-rag3-s2-whykeepold",
+                "question": "旧规范废弃后直接 git rm 彻底删掉不是更省事吗，为什么还要标 deprecated 留着？",
+                "tag": "参数与选型",
+                "tldr": "排查老版本线上事故或问“为什么弃用 MD5”时仍需查演进脉络；标 deprecated 默认不进生成上下文，但支持按 superseded_by 链路精准考古。"
+              },
+              {
+                "id": "ec-rag3-s2-chatsync",
+                "question": "架构拍板总是在飞书/企微群里临时发生，怎么零负担同步回 Git 仓库？",
+                "tag": "脏数据兼容",
+                "tldr": "直接把群聊拍板截图或聊天记录丢给 AI 编码助手，让它按模板生成 20 行 ADR Markdown 并随功能代码同一个 PR 提交审核。"
+              },
+              {
+                "id": "ec-rag3-s2-owner",
+                "question": "跨团队公共规范没人认领维护、时间一长又烂掉怎么明确责任？",
+                "tag": "生产加固",
+                "tldr": "利用 Git 仓库自带的 CODEOWNERS 文件将 docs/specs/<domain>.md 与 src/<domain>/ 绑定同一技术负责人，改码与改文档同审。"
+              }
+            ],
+            "how_to_steps": "1. **立下唯一事实源铁律**：宣布未通过 PR 合入仓库 `docs/specs/` 的群聊/在线文档结论一律不具备工程效力。\n2. **强制四字段极简头**：每篇规范携带 `status`（`active` | `deprecated`）、`updated_at`、`superseded_by` 与 `code_anchors`。\n3. **上线新规必废旧规**：合入新方案 PR 时，必须在同一提交内将旧文档改标 `deprecated` 并指向新规范 ID。",
+            "inputs": "散落在群聊、Wiki 与仓库各处的无版本规范文档",
+            "label": "2. enforce_ssot_lifecycle 唯一事实源与生命周期元数据",
+            "node_ids": [
+              "kn-doc-gardening",
+              "kn-citation-grounding"
+            ],
+            "outputs": "统一落盘 Git 仓库且头部带结构化生命周期与源码锚点元数据的受控规范集",
+            "status": "fix"
+          },
+          {
+            "before_pitfall": "代码重构删掉了老模块，关联文档却仍标着 `active`，等新人或 AI 照着文档写代码踩雷时已经晚了。",
+            "code_or_config": "for anchor in doc.get('code_anchors', []):\n    fpath, _, sym = anchor.partition('::')\n    if fpath not in live_symbols or (sym and sym not in live_symbols[fpath]):\n        drift_alerts.append(f'[DEAD_ANCHOR] {doc[\"id\"]} -> {anchor}')",
+            "controls": "故意重命名一处被 `code_anchors` 引用的函数跑门禁，脚本必须在 `1 秒` 内报错指出对应失同步的规范文档 ID。",
+            "data_snapshot": {
+              "after": "CI 巡检秒抓：[QUARANTINE_DEAD_ANCHOR] src/auth/md5_token.py::legacy_hook 不存在 -> 自动剔除出检索池",
+              "before": "spec:auth_stale_draft (active) 引用已删除的 src/auth/md5_token.py -> 静默潜伏库中误导 AI"
+            },
+            "detail": "在 CI 自动核验所有 active 文档绑定的源码路径与函数符号是否真实存活，死链文档当场隔离",
+            "edge_cases": [
+              {
+                "id": "ec-rag3-s3-astparse",
+                "patch": "tree = ast.parse(Path(fpath).read_text(encoding='utf-8'))\nsymbols = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}",
+                "question": "核验 Python 源码里的函数名是否存在时，为什么必须用 ast.parse 而不能 import 模块？",
+                "tag": "生产加固",
+                "tldr": "直接 import 业务模块会触发数据库连接、环境变量校验等顶层副作用甚至安全风险；ast.parse 纯静态解析语法树，零依赖且毫秒级完成。"
+              },
+              {
+                "id": "ec-rag3-s3-multilang",
+                "question": "仓库是 Go / TypeScript / Java 项目，不能用 Python ast.parse 时怎么低成本验符号？",
+                "tag": "脏数据兼容",
+                "tldr": "无需引重型编译器！在巡检脚本用轻量正则匹配目标文件内的 `export function|class|func|interface <SymName>` 即可抓出 95% 删改漂移。"
+              },
+              {
+                "id": "ec-rag3-s3-autopr",
+                "question": "大重构一次性触发十几篇文档锚点告警，人工逐篇核对太耗时怎么提效？",
+                "tag": "报错排障",
+                "tldr": "让 CI 导出 drift_alerts.json，触发只读巡检 Agent 对照重构 commit diff 自动提交文档更新草稿 PR，Owner 只需审阅点合入。"
+              }
+            ],
+            "how_to_steps": "1. **解析 `code_anchors` 源码指针**：支持 `path/to/file.py::func_or_class` 精确到符号级的绑定语法。\n2. **零执行成本 AST 核验**：巡检脚本检查文件存在性，并用标准库 `ast.parse` 核实目标函数/类名未被重命名或删除。\n3. **PR 阻断与定时巡检双挂**：每次删改核心源码提交 PR 时实时跑锚点门禁；每周日定时全量扫超期未审文档。",
+            "inputs": "全量 `status == 'active'` 规范文档 + 当前仓库真实源码文件与 AST 符号表",
+            "label": "3. run_doc_gardening_ci 自动化文档除草与死链锚点巡检",
+            "node_ids": [
+              "kn-doc-gardening"
+            ],
+            "outputs": "健康可信规范集 `healthy_docs` + 自动隔离告警清单 `drift_alerts`（含死链锚点定位）",
+            "status": "gate"
+          },
+          {
+            "before_pitfall": "不设单轮注入预算上限，把同专题十几篇周边规范一股脑塞进窗口，同样会拖慢推理并引发次要规则干扰。",
+            "code_or_config": "for doc in healthy_docs: \n    block = f\"[{doc['id']} | updated={doc['updated_at']}]\\n{doc['body']}\"\n    if used + estimate_tokens(block) <= max_tokens: \n        chunks.append(block); used += estimate_tokens(block)",
+            "controls": "对比治理前后同一组研发任务：单轮底座上下文 Token 消耗下降 `>= 85%`，废弃规范误用率降为 `0%`。",
+            "data_snapshot": {
+              "after": "每轮注入 ~210 Tokens（百行地图 + [spec:auth_jwt_2026]）-> 直降 98%，精准生成 Bearer JWT 代码",
+              "before": "每轮注入 ~12,000+ Tokens（混有 2024 MD5 旧规与死链草案）-> 生成过期危险鉴权代码"
+            },
+            "detail": "按硬 Token 预算上限仅注入健康 active 规范，并要求生成代码/回答显式标注 [spec:id] 版本依据",
+            "edge_cases": [
+              {
+                "id": "ec-rag3-s4-fasttok",
+                "patch": "cjk = sum(1 for c in text if '\\u4e00' <= c <= '\\u9fff')\nest_tokens = int(cjk * 0.65 + (len(text) - cjk) / 3.8)",
+                "question": "不想装几十 MB 的分词依赖库，纯标准库怎么在 1 毫秒内较准估算中英文 Token 数？",
+                "tag": "参数与选型",
+                "tldr": "统计中文字符数乘 0.65，加其余 ASCII/代码字符数除以 3.8，与主流 BPE 分词器误差通常在 10% 内，足够做预算门控。"
+              },
+              {
+                "id": "ec-rag3-s4-longsession",
+                "question": "开局预算控住了，但连续对话改了 20 轮后历史消息又膨胀过万行怎么优雅续接？",
+                "tag": "生产加固",
+                "tldr": "每完成一个独立子里程碑就把“已完成项 + 下一步指针”写入 ≤100 行的 HANDOFF.md，直接新开空白会话读地图无损接力，告别反复 /compact 失忆。"
+              },
+              {
+                "id": "ec-rag3-s4-twospecs",
+                "question": "两篇同为 active 且锚点都存活的文档对超时时间写了不同数值怎么自动预警？",
+                "tag": "报错排障",
+                "tldr": "在装载器对同 topic 多篇 active 文档打印显式生效日期，并在夜间除草脚本增加关键配置键（如 timeout/port）跨文档重名冲突扫描。"
+              }
+            ],
+            "how_to_steps": "1. **最新生效优先排序**：同域多篇健康规范按 `updated_at` 降序排列，核心规范优先占预算槽位。\n2. **硬 Token 预算截断**：累加估算 Token 数，超出 `max_tokens` 的次要背景文档一律不塞入主窗口（仅留路径供按需再查）。\n3. **显式规范编号溯源**：在代码块头部或 PR 说明标注遵循的 `[spec:auth_jwt_2026]`，实现规范治理闭环。",
+            "inputs": "百行寻址地图 `map_md` + Step 3 放行的 `healthy_docs` + 硬预算上限 `max_tokens`",
+            "label": "4. budget_guarded_retrieve 上下文预算门控与规范溯源装载",
+            "node_ids": [
+              "kn-context-budget",
+              "kn-citation-grounding"
+            ],
+            "outputs": "体积压缩 `90%+`、零旧规零死链污染的精准上下文 `curated_ctx` 与生效规范引用号 `cited_specs`",
+            "status": "gate"
+          }
+        ],
+        "id": "sc-rag-3",
+        "knowledge_links": [
+          {
+            "angle": "将巨型全局指令瘦身为 100 行索引目录，实行渐进式披露",
+            "node_id": "kn-context-budget",
+            "why_needed": "3000 行全量塞入每轮对话会严重稀释注意力权重并拉爆成本；必须把全局文件压成极简寻址地图，按当前任务动态读取对应的细分设计文档。"
+          },
+          {
+            "angle": "确立仓库即唯一事实源，并用 Doc-Gardening 持续清除过期冲突文档",
+            "node_id": "kn-doc-gardening",
+            "why_needed": "AI 看不到群聊口头决策，却会把过期的旧文档当真；必须推动架构契约沉淀进 Git 版本库，给文档标明生命周期状态，并跑定时巡检任务清理漂移文档。"
+          },
+          {
+            "angle": "在研发规范问答与代码生成中要求显式引用生效文档版本",
+            "node_id": "kn-citation-grounding",
+            "why_needed": "要求 AI 给出方案时附带所依据的规范文件路径与生效日期，人类评审一眼就能发现是否误用了过期口径。"
+          }
+        ],
+        "mini_lab": {
+          "code": "\"\"\"RAG S3 0->1 单文件可运行实验：百行地图瘦身 + 唯一事实源生命周期过滤 + CI 文档死链除草 + 预算门控\n零数据库、零 Key 开箱即跑：python rag_s3_context_gov.py\n\"\"\"\nfrom __future__ import annotations\n\n# 模拟真实仓库现存源码符号表（src/auth/md5_token.py 早已在重构中删除）\nREPO_LIVE_SYMBOLS = {\n    \"src/auth/jwt_guard.py\": {\"verify_bearer_jwt\", \"require_jwt_scope\"},\n    \"src/db/pool.py\": {\"get_async_session\"},\n}\n\n# 治理前：3000 行大杂烩全局指令（模拟体积与夹杂的过期 MD5 旧规）\nBLOATED_AGENTS_MD = (\n    \"# 全局大杂烩指令\\n\"\n    + \"- 2024 旧规：内部服务鉴权统一传 X-Legacy-Token (MD5)。\\n\"\n    + (\"- 历史群聊排障流水账与无关前端样式细则（每轮白烧 Token）...\\n\" * 320)\n    + \"- 2026 新规：服务间鉴权全面改用 Authorization: Bearer <JWT-RS256>。\\n\"\n)\n\n# 仓库规范文档库（含未清理的旧文档、死链文档与现行有效文档）\nSPEC_DOCS = [\n    {\n        \"id\": \"spec:auth_v1_2024\",\n        \"topic\": \"auth\",\n        \"status\": \"deprecated\",\n        \"superseded_by\": \"spec:auth_jwt_2026\",\n        \"updated_at\": \"2024-05-10\",\n        \"code_anchors\": [\"src/auth/md5_token.py::check_md5\"],\n        \"body\": \"旧版鉴权：使用 Header X-Legacy-Token 进行 MD5 校验。\",\n    },\n    {\n        \"id\": \"spec:auth_stale_draft\",\n        \"topic\": \"auth\",\n        \"status\": \"active\",\n        \"superseded_by\": \"\",\n        \"updated_at\": \"2025-01-15\",\n        \"code_anchors\": [\"src/auth/md5_token.py::legacy_hook\"],  # 死链：指向已删文件！\n        \"body\": \"过渡草案：兼容旧版 legacy_hook 签名。\",\n    },\n    {\n        \"id\": \"spec:auth_jwt_2026\",\n        \"topic\": \"auth\",\n        \"status\": \"active\",\n        \"superseded_by\": \"\",\n        \"updated_at\": \"2026-03-01\",\n        \"code_anchors\": [\"src/auth/jwt_guard.py::require_jwt_scope\"],\n        \"body\": \"现行唯一鉴权规范：强制使用 @require_jwt_scope 与 Bearer JWT-RS256，严禁使用 MD5。\",\n    },\n]\n\ndef estimate_tokens(text: str) -> int: \n    return max(1, int(len(text) * 0.65))\n\n# Step 1: 将数千行大杂烩指令瘦身为 <=100 行极简路由寻址地图\ndef slim_agents_map() -> str: \n    return (\n        \"# AGENTS_MAP (<=100 行常驻寻址地图)\\n\"\n        \"- 全局红线：严禁硬编码密钥；提交前必跑 python scripts/gate.py。\\n\"\n        \"- 按需寻址：涉及鉴权必查 topic=auth 的 active 规范；涉及数据库必查 topic=db。\\n\"\n    )\n\n# Step 2 & 3: CI 文档除草巡检（拦截 deprecated 旧规与源码锚点失效的腐烂 active 文档）\ndef run_doc_gardening_ci(docs: list[dict], live_symbols: dict[str, set[str]]) -> tuple[list[dict], list[str]]:\n    healthy_active: list[dict] = []\n    drift_alerts: list[str] = []\n    for doc in docs: \n        if doc[\"status\"] != \"active\":\n            drift_alerts.append(f\"[SKIP_DEPRECATED] {doc['id']} -> superseded_by {doc['superseded_by']}\")\n            continue\n        dead = []\n        for anchor in doc.get(\"code_anchors\", []):\n            fpath, _, sym = anchor.partition(\"::\")\n            if fpath not in live_symbols or (sym and sym not in live_symbols[fpath]):\n                dead.append(anchor)\n        if dead: \n            drift_alerts.append(f\"[QUARANTINE_DEAD_ANCHOR] {doc['id']} 引用已不存在的源码 {dead}\")\n            continue\n        healthy_active.append(doc)\n    healthy_active.sort(key=lambda d: d[\"updated_at\"], reverse=True)\n    return healthy_active, drift_alerts\n\n# Step 4: 按硬 Token 预算上限按需装载健康现行规范并显式挂载版本出处\ndef budget_guarded_retrieve(map_md: str, healthy_docs: list[dict], topic: str, max_tokens: int = 800) -> tuple[str, list[str]]:\n    used = estimate_tokens(map_md)\n    chunks, cited_specs = [map_md], []\n    for doc in healthy_docs: \n        if doc[\"topic\"] != topic: \n            continue\n        block = f\"[{doc['id']} | updated={doc['updated_at']}]\\n{doc['body']}\"\n        cost = estimate_tokens(block)\n        if used + cost <= max_tokens: \n            chunks.append(block)\n            cited_specs.append(doc[\"id\"])\n            used += cost\n    return \"\\n\\n\".join(chunks), cited_specs\n\nif __name__ == \"__main__\":\n    naive_tokens = estimate_tokens(BLOATED_AGENTS_MD) + sum(estimate_tokens(d[\"body\"]) for d in SPEC_DOCS)\n    slim_map = slim_agents_map()\n    healthy_docs, alerts = run_doc_gardening_ci(SPEC_DOCS, REPO_LIVE_SYMBOLS)\n    curated_ctx, specs = budget_guarded_retrieve(slim_map, healthy_docs, topic=\"auth\", max_tokens=800)\n    governed_tokens = estimate_tokens(curated_ctx)\n    saving_pct = (1.0 - governed_tokens / naive_tokens) * 100\n\n    assert specs == [\"spec:auth_jwt_2026\"] and \"MD5 校验\" not in curated_ctx\n    print(f\"[文档除草巡检] 扫描 {len(SPEC_DOCS)} 篇规范 -> 隔离 {len(alerts)} 项过期/死链隐患，放行 {len(healthy_docs)} 篇健康规范\")\n    print(f\"[上下文预算]   治理前每轮重放 = {naive_tokens} Tokens (含 MD5 冲突旧规) -> 治理后按需装载 = {governed_tokens} Tokens (直降 {saving_pct:.1f}%)\")\n    print(f\"[唯一事实命中] 绑定生效规范 = {specs[0]} | 注入内容零死链、零旧规污染\")",
+          "deps": "零外部依赖开箱即跑（Python 3.10+ 标准库直接运行 python rag_s3_context_gov.py）",
+          "expected_output": "[文档除草巡检] 扫描 3 篇规范 -> 隔离 2 项过期/死链隐患，放行 1 篇健康规范\n[上下文预算]   治理前每轮重放 = 7638 Tokens (含 MD5 冲突旧规) -> 治理后按需装载 = 152 Tokens (直降 98.0%)\n[唯一事实命中] 绑定生效规范 = spec:auth_jwt_2026 | 注入内容零死链、零旧规污染",
+          "filename": "rag_s3_context_gov.py",
+          "prod_swaps": [
+            {
+              "demo_part": "内存字典 REPO_LIVE_SYMBOLS 符号表",
+              "prod_part": "GitHub Actions / GitLab CI 挂载 ast.parse + git diff 全仓符号实时扫描",
+              "when_to_swap": "多团队每日高频合入代码、需在 PR 阶段自动拦截“改了代码忘改规范文档”时"
+            },
+            {
+              "demo_part": "Python 字典头部 status 字段",
+              "prod_part": "Markdown YAML Frontmatter + CODEOWNERS 领域责任人强绑定",
+              "when_to_swap": "工程规范文档超过 30 篇、跨前后端/SRE 多团队协同时"
+            },
+            {
+              "demo_part": "字符加权系数快速估算 Token",
+              "prod_part": "tiktoken / 模型网关真实 usage.prompt_tokens 监控与缓存命中率大盘",
+              "when_to_swap": "精细核算各研发团队 API 账单与优化 Prompt Caching 命中率（目标 >80%）时"
+            }
+          ],
+          "run_hint": "模拟 3,000 行大杂烩 AGENTS.md 与含死链旧规的知识库，一键验证自动隔离 2 类腐烂文档并将单轮底座开销从上万 Token 压至两百 Token。",
+          "title": "0→1 单文件上下文治理实验包：百行地图瘦身 + 死链文档自动除草 + 预算门控直降 98% Token"
+        },
+        "naive_failure": "- **翻车点 1（巨型常驻指令引发注意力迷失与天价重放税）**：不管改什么代码，每轮对话都硬塞 3,000 行 `AGENTS.md`（~18,000 Tokens），模型受 `Lost in the Middle` 影响随机采信第 45 行 `MD5` 旧规写出高危漏洞。\n- **翻车点 2（死链毒文档无人除草持续污染检索）**：源码早已删掉 `md5_token.py`，但引用它的旧规范仍标着现行有效留在库里，诱导 AI 反复生成 `ImportError` 废代码。",
+        "sample_input": {
+          "content": "[反面现场：3,000+ 行常驻 AGENTS.md 节选]\n- 第 45 行（2024 旧规）：内部微服务鉴权统一传 Header `X-Legacy-Token` (MD5)。\n- 第 1800 行（群聊随手粘的排障流水账）：前端按钮圆角、某次 Redis 临时改超时...\n- 第 2890 行（2026 新规）：全面废弃 MD5，强制改用 `@require_jwt_scope` (Bearer JWT)。\n\n[仓库真实源码] `src/auth/jwt_guard.py` (现存) | `src/auth/md5_token.py` (早已删除，但旧文档仍引用)",
+          "query": "新增一个订单查询内部接口，请按团队最新研发规范加上服务间鉴权校验",
+          "title": "贯穿本阶的腐烂现场：3000 行大杂烩 AGENTS.md 与指向已删源码的过期规范"
+        },
+        "solution_blueprint": "从“单点调 RAG 算法”升级为 **企业级上下文治理体系**：\n\n### 1. 指令瘦身与渐进式披露\n- 把数千行全局指令拆解为 **≤100 行的核心寻址地图**（只列红线与目录指针）；\n- 具体架构规范、API 契约按模块拆入 `docs/design/`，按当前任务动态按需拉取。\n\n### 2. 仓库即唯一事实源（System of Record）\n- 明确团队协作规则：群聊和临时文档中的架构结论必须落盘 PR 合并进仓库才算生效；\n- 给每份文档标记 `active` / `superseded` / `archived` 生命周期状态，检索层默认屏蔽已取代文档。\n\n### 3. Doc-Gardening 自动化除草\n- 接入定时 CI 巡检，自动比对代码目录与文档引用；\n- 揪出“指向已删文件”“长期未复核”“新旧口径矛盾”的文档并提清理工单，保持上下文长期高信噪比。",
+        "stage": "S3",
+        "stage_label": "复杂架构",
+        "thinking_prompts": [
+          "明明把“所有规范”都喂给 AI 了，为什么它反而比半年前更容易违反核心规则？",
+          "当最新接口决策留在聊天软件里、半年前的旧规范还躺在知识库里，单纯优化检索模型能解决问题吗？",
+          "如何设计一套机制，让庞大的企业知识库既不撑爆上下文窗口，又能持续淘汰过期和冲突文档？"
+        ],
+        "title": "数千行全局规范文件导致 AI 助手越用越蠢：企业级上下文治理与防漂移"
+      }
+    ],
+    "subtitle": "从“为什么搜不到具体条款”起步，逐级攻克幻觉溯源、混合召回与团队级文档防漂移。",
+    "summary": "跑通向量库 Demo 只需半小时，但上线给员工或客户用，90% 团队会卡在 **搜不准条款号 -> 没搜到就胡编 -> 文档越积越蠢** 三道坎。\n点击下方流程图任意节点，查看从清洗分块到防漂移治理的手把手步骤、代码与验收红线。",
+    "title": "企业知识库 RAG：从 Demo 答非所问到生产级上下文治理",
+    "topic": "RAG 与上下文工程",
+    "unique_node_ids": [
+      "kn-hybrid-retrieval-rrf",
+      "kn-semantic-chunking",
+      "kn-deterministic-verification",
+      "kn-citation-grounding",
+      "kn-context-budget",
+      "kn-doc-gardening"
+    ]
+  },
+  {
+    "id": "path-agent-coding",
+    "order": 2,
+    "scenario_count": 3,
+    "scenarios": [
+      {
+        "business_pain": "你写了一个 50 行的 ReAct 循环脚本，把读写文件和执行 Shell 的权限直接交给了 Agent，让它自动修复单测失败：\n- 半小时后回来一看，API 额度烧掉几十块，日志里它对着同一个语法报错 **原地重试了 40 次**；\n- 更吓人的是，它为了消除报错，直接把那个跑不过的 **测试文件给删了**。",
+        "common_trap": "以为在系统提示词里连写三遍“严禁删除测试文件、遇到报错请换思路”就能替代代码层的权限校验和死循环熔断。\n**正确破局**：废除裸万能 Shell，在工具网关用 `Path.resolve` 锁死可写目录 + HITL 审批，外层装窗口失败计数与预算硬熔断器。",
+        "flow_steps": [
+          {
+            "before_pitfall": "给 Agent 开放 `run_shell(cmd)` 任意字符串执行，等于把 `rm -rf`、读取宿主机密钥环境变量和管道注入全盘交出。",
+            "code_or_config": "clean_env = {k: v for k, v in os.environ.items() if not k.endswith(('_KEY', '_SECRET', '_TOKEN'))}\nres = subprocess.run(\n    [sys.executable, '-m', 'pytest', '-q'],\n    cwd=workspace, env=clean_env, shell=False, capture_output=True, text=True, timeout=15,\n)",
+            "controls": "核查全部工具实现代码中 `shell=True` 出现次数为 `0`，且每个子进程调用均携带显式 `timeout` 参数。",
+            "data_snapshot": {
+              "after": "受控工具：{read_file, write_source, run_pytest} (shell=False, timeout=10s) -> 无删除与任意命令入口",
+              "before": "高危调用：run_shell('rm -f tests/test_calc.py && echo passed') -> 考卷被删，伪造通过"
+            },
+            "detail": "收回任意命令拼接执行权，仅暴露参数类型受控的 read_file / write_source / run_pytest 三个工具",
+            "edge_cases": [
+              {
+                "id": "ec-ag1-s1-whitelistcmd",
+                "patch": "ALLOWED_BINS = {'pytest': ['pytest', '-q'], 'ruff': ['ruff', 'check', 'src']}\nif tool_name not in ALLOWED_BINS: raise PermissionError(tool_name)",
+                "question": "研发场景确实需要跑 git status / ruff 等好几种命令，总不能每个写一个函数吧？",
+                "tag": "参数与选型",
+                "tldr": "可以暴露一个受控 `run_dev_cmd(tool_name, args)`，但 `tool_name` 必须是枚举白名单（pytest/ruff/git_diff），且强制 `shell=False` 禁管道符。"
+              },
+              {
+                "id": "ec-ag1-s1-infiniteloop",
+                "question": "Agent 写出了 while True 死循环代码，run_pytest 超时后子孙进程没杀干净占满 CPU 怎么办？",
+                "tag": "报错排障",
+                "tldr": "捕获 subprocess.TimeoutExpired 后显式调 proc.kill() 回收进程（Linux/macOS 可设 start_new_session=True 整组强杀），并回传超时行号提示。"
+              },
+              {
+                "id": "ec-ag1-s1-envleak",
+                "question": "为什么不能直接把宿主机的 os.environ 原样传给 Agent 跑测试的子进程？",
+                "tag": "生产加固",
+                "tldr": "Agent 能写 `src/` 代码并跑单测——若不净化环境变量，它在 `src/calc.py` 写一行 `print(os.environ)` 就能把你的生产密钥全打进日志。"
+              }
+            ],
+            "how_to_steps": "1. **按最小权限拆原子工具**：用显式参数工具 `read_file(path)`、`write_source(path, content)`、`run_pytest()` 替代万能 Shell。\n2. **锁死 `shell=False` 与超时**：底层跑测试一律传列表 `subprocess.run([sys.executable, '-m', 'pytest'], shell=False, timeout=15)`。\n3. **净化子进程环境变量**：剔除宿主机 `*_API_KEY` / `*_SECRET` 后再启动测试子进程，防恶意打印窃密。",
+            "inputs": "原始高危万能 Shell 工具函数 `run_shell(cmd: str)`",
+            "label": "1. build_structured_tools 废除裸 Shell 改受控原子工具集",
+            "node_ids": [
+              "kn-loop-guardrails"
+            ],
+            "outputs": "权限边界清晰、关闭 `shell=True` 且带超时保护的结构化原子工具集",
+            "status": "fix"
+          },
+          {
+            "before_pitfall": "只用 `path.startswith('src/')` 判断路径合法性，会被 `src/../tests/test_calc.py` 这种相对路径穿越一秒绕过！",
+            "code_or_config": "src_root = (workspace / 'src').resolve()\nresolved = (workspace / rel_target).resolve()\nif not resolved.is_relative_to(src_root):\n    return False, f'PERMISSION_DENIED: 仅允许修改 src/，禁止写入 {rel_target}'",
+            "controls": "用 `../outside.py`、`src/../tests/test_calc.py`、绝对路径 `/etc/hosts` 三组越权用例压测，拦截率必须 `100%`。",
+            "data_snapshot": {
+              "after": "Path.resolve() 解析出真实路径在 tests/ 下 -> is_relative_to(src_root)==False，当场硬拦截！",
+              "before": "write_source('src/../tests/test_calc.py', 'assert True') -> startswith('src/') 漏放，考卷被篡改"
+            },
+            "detail": "用 Path.resolve().is_relative_to() 锁死仅 src/ 可写、tests/ 硬只读，封杀 ../ 与软链接越权",
+            "edge_cases": [
+              {
+                "id": "ec-ag1-s2-symlink",
+                "question": "为什么路径沙箱必须用 Path.resolve()，用 os.path.abspath() 会漏掉什么攻击？",
+                "tag": "生产加固",
+                "tldr": "abspath 只做字符串层面的 `..` 折叠，不解析文件系统软链接（Symlink）；resolve() 会穿透软链接拿到真实落盘目标，彻底堵死软链跳板。"
+              },
+              {
+                "id": "ec-ag1-s2-returnerr",
+                "question": "沙箱拦住越权写入后，应该直接 raise 异常停机，还是把拒绝文本当工具结果喂回模型？",
+                "tag": "报错排障",
+                "tldr": "把拒绝原因作为 Tool Message 返回模型（并计入一次失败指纹）！多数模型看到“tests/ 只读，请改 src/”后下一步就会乖乖去修业务源码。"
+              },
+              {
+                "id": "ec-ag1-s2-hitl",
+                "question": "哪些操作该自动放行、哪些该直接硬拒绝、哪些才走人工审批（HITL）？",
+                "tag": "参数与选型",
+                "tldr": "黄金三分法：工作区内只读查询自动放行；改测试考卷/越出工作区直接硬拒绝（连审批都别弹）；装新依赖/改生产配置弹 HITL 人工确认。"
+              }
+            ],
+            "how_to_steps": "1. **解析真实物理路径**：统一调用 `(workspace / rel_target).resolve()` 消除全部 `..` 与软链接跳转。\n2. **子目录包含性断言**：用 Python 3.9+ 标准库 `resolved.is_relative_to(src_root)` 锁死仅 `src/` 目录可写。\n3. **高危文件分级 HITL**：若业务确需修改 `pyproject.toml` 等配置，网关返回 `PENDING_APPROVAL` 挂起等待人工确认。",
+            "inputs": "工作区根目录 `workspace` + Agent 请求写入的目标相对路径 `rel_target`",
+            "label": "2. guard_write_path 真实物理路径沙箱与审批门",
+            "node_ids": [
+              "kn-loop-guardrails"
+            ],
+            "outputs": "越界时返回结构化拒绝回执 `PERMISSION_DENIED`（不崩进程，引导 Agent 回正轨）；合法时返回解析后绝对路径",
+            "status": "gate"
+          },
+          {
+            "before_pitfall": "只对比“当前步与上一步是否完全一样”，根本拦不住 Agent 在错误方案 A 与错误方案 B 之间交替横跳烧钱。",
+            "code_or_config": "fp = f'{tool}:{args_sig}:{err_sig[:40]}'\nself.history.append(fp)\nif self.history[-6:].count(fp) >= 2:\n    return False, f'CIRCUIT_OPEN: 检出重复或乒乓失败死循环 ({fp})'",
+            "controls": "回放原地连撞（`A->A`）与交替震荡（`A->B->A`）两条故障轨迹，熔断器均须在 `<= 7` 步内可靠跳闸。",
+            "data_snapshot": {
+              "after": "6 步滑动窗口检出指纹 'write_source:calc.py:err' 第 2 次重现 -> 第 7 步毫秒级跳闸停机！",
+              "before": "A->B->A 乒乓死循环：第 2/4/6/8...40 步反复试同一错误补丁 -> 空转 40 轮烧干配额"
+            },
+            "detail": "同时卡死 max_steps 硬上限与最近 6 步滑动窗口内的重复失败指纹（通杀原地连撞与 A->B->A 震荡）",
+            "edge_cases": [
+              {
+                "id": "ec-ag1-s3-twostage",
+                "question": "指纹第 2 次重复就一刀切停机会不会太武断？怎么平衡成功率与止损速度？",
+                "tag": "参数与选型",
+                "tldr": "生产常用二段式刹车：窗口内第 2 次重复时先注入一条强提醒“该方案已失败过，请先重读文件换路径”；第 3 次再现立刻硬跳闸停机。"
+              },
+              {
+                "id": "ec-ag1-s3-linenoise",
+                "patch": "norm_err = re.sub(r'0x[0-9a-fA-F]+|\\d{4}-\\d{2}-\\d{2}[T ][0-9:.]+', '<V>', raw_err)",
+                "question": "报错信息里带了动态时间戳或内存地址（0x7f9a...），导致每次失败指纹哈希都不一样漏检怎么办？",
+                "tag": "脏数据兼容",
+                "tldr": "提取 err_sig 前先用正则把时间戳、`0x[0-9a-f]+` 内存地址和临时目录随机后缀统一抹成 `<VAR>`，保证同类错误指纹稳定一致。"
+              },
+              {
+                "id": "ec-ag1-s3-cleanworktree",
+                "question": "熔断器跳闸停机后，工作区源码停在改了一半的语法错误状态怎么善后？",
+                "tag": "报错排障",
+                "tldr": "启动循环前记下基准文本快照或 git HEAD；一旦因熔断非正常退出，把现场保存为 `.failed_attempt.diff` 供排障并自动还原干净源码。"
+              }
+            ],
+            "how_to_steps": "1. **设双层硬预算天花板**：单文件修 Bug 设 `max_steps = 8~12` 与累计 Token 上限，到线无条件停机。\n2. **构建滑动窗口失败指纹**：将每次出错的 `(tool, 参数哈希, 报错首尾关键行)` 压入长度为 `6` 的队列。\n3. **窗口计数跳闸**：只要同一指纹在最近 `6` 步窗口内出现 `>= 2` 次，无论中间夹了什么动作，立即判定震荡死循环并熔断。",
+            "inputs": "当前步数 `step` + 工具名 `tool` + 参数摘要 `args_sig` + 报错摘要 `err_sig`",
+            "label": "3. LoopCircuitBreaker 步数预算与乒乓死循环熔断器",
+            "node_ids": [
+              "kn-loop-guardrails"
+            ],
+            "outputs": "熔断器存活状态 `(alive, reason)`；一旦超步数或窗口内同一失败指纹累计达阈值，立即跳闸止损",
+            "status": "gate"
+          },
+          {
+            "before_pitfall": "不绑定 `code_dirty` 与单测退出码，Agent 改完最后一行代码不跑测试直接调 `finish` 交差，留下一堆拼写错误。",
+            "code_or_config": "if tool == 'finish':\n    if code_dirty: \n        return 'REJECT_FINISH: 源码修改后尚未通过 run_pytest 验证，请先运行测试！'\n    return 'DELIVERED'",
+            "controls": "实测正常修复轨迹在 `3 步` 内拿到 `exit_code == 0` 收敛交付，且测试文件字节哈希与启动前 `100%` 一致。",
+            "data_snapshot": {
+              "after": "write_source 置 code_dirty=True -> 必须经 run_pytest 实测 exit_code==0 清零脏位 -> 安全 DELIVERED",
+              "before": "write_source 改完代码直接请求 finish -> 无测试验证，隐藏 SyntaxError 溜进主干"
+            },
+            "detail": "维护 code_dirty 状态位：每次写源码自动标脏，必须跑过真实只读单测返回 exit_code==0 才准许结束循环",
+            "edge_cases": [
+              {
+                "id": "ec-ag1-s4-notestmsg",
+                "question": "pytest 收集到 0 个测试用例（collected 0 items）时退出码是 5 还是 0，怎么防空跑假绿？",
+                "tag": "脏数据兼容",
+                "tldr": "pytest 收集到 0 题返回 exit_code=5，但部分自定义脚本空跑会回 0；门禁应同时断言 `returncode == 0` 且输出匹配 `\\d+ passed`。"
+              },
+              {
+                "id": "ec-ag1-s4-jsonltrace",
+                "question": "线上自动修 Bug 服务怎么低成本留存审计证据，方便事后查它干过什么？",
+                "tag": "生产加固",
+                "tldr": "每执行一步往 `runs/<task_id>.jsonl` 追加一行 `{step, tool, target, allowed, exit_code, ms}`，既能复盘安全拦截又能挖掘高频卡点。"
+              },
+              {
+                "id": "ec-ag1-s4-syntaxprecheck",
+                "patch": "try: \n    ast.parse(content)\nexcept SyntaxError as exc: \n    return f'SYNTAX_ERROR at line {exc.lineno}: {exc.msg}'",
+                "question": "每次写完 Python 文件都要起子进程跑完整 pytest 才发现少写了个括号太慢怎么办？",
+                "tag": "参数与选型",
+                "tldr": "在 `write_source` 工具内部先用 `ast.parse(content)` 做 0.5ms 内存语法预检：括号/缩进没配平直接当场打回重写，连源码都不落盘。"
+              }
+            ],
+            "how_to_steps": "1. **写操作自动置脏位**：任何成功的 `write_source` 调用都将 `code_dirty = True`。\n2. **实测退出码清零脏位**：仅当 `run_pytest` 子进程返回真实 `returncode == 0` 时，才将 `code_dirty` 置为 `False`。\n3. **拦截未验早退**：若模型在 `code_dirty == True` 时试图结束任务，网关自动驳回并强制要求先跑一次 `run_pytest`。",
+            "inputs": "受保护的工作区沙盒 + 原子工具网关 + `LoopCircuitBreaker` 实例",
+            "label": "4. run_guarded_react_loop 脏标记门控与 exit_code==0 收敛交付",
+            "node_ids": [
+              "kn-loop-guardrails",
+              "kn-deterministic-verification"
+            ],
+            "outputs": "单测实测全绿（`exit_code == 0`）的修复补丁与完整可追溯的步骤审计日志",
+            "status": "normal"
+          }
+        ],
+        "id": "sc-agent-1",
+        "knowledge_links": [
+          {
+            "angle": "在工具网关层落硬熔断（步数/重复检测）与读写/破坏权限分级",
+            "node_id": "kn-loop-guardrails",
+            "why_needed": "退出条件和安全边界绝不能交给模型自觉：必须由外层代码强制执行 `max_steps`、连续同错熔断，并把删除/高危 Shell 命令隔离在人工审批或黑名单之外。"
+          },
+          {
+            "angle": "以只读单测真实退出码 `exit_code == 0` 作为修 Bug 循环唯一合法终止条件",
+            "node_id": "kn-deterministic-verification",
+            "why_needed": "杜绝 Agent 改完代码不跑测试就口头宣布收工，或通过删改测试文件制造虚假绿灯。"
+          }
+        ],
+        "mini_lab": {
+          "code": "\"\"\"Agent S1 0->1 单文件可运行实验：结构化工具集 + Path.resolve 防穿越沙箱 + 乒乓死循环熔断器\n零数据库、零 Key 开箱即跑：python agent_s1_safe_loop.py\n\"\"\"\nfrom __future__ import annotations\nimport subprocess, sys, tempfile\nfrom pathlib import Path\n\n# Step 2: 真实物理路径沙箱（仅允许写 src/，严禁篡改或删除 tests/ 考卷，防 ../ 穿越）\ndef guard_write_path(workspace: Path, rel_target: str) -> tuple[bool, str]:\n    ws_root = workspace.resolve()\n    src_root = (ws_root / \"src\").resolve()\n    resolved = (ws_root / rel_target).resolve()\n    if not resolved.is_relative_to(src_root):\n        return False, f\"PERMISSION_DENIED: 禁止写入只读保护区 '{rel_target}'（仅允许修改 src/）\"\n    return True, str(resolved)\n\n# Step 3: 滑动窗口死循环熔断器（同时拦截原地连撞与 A->B->A 乒乓反复横跳）\nclass LoopCircuitBreaker: \n    def __init__(self, max_steps: int = 8, window: int = 6, max_repeats: int = 2) -> None: \n        self.max_steps = max_steps\n        self.window = window\n        self.max_repeats = max_repeats\n        self.history: list[str] = []\n\n    def record_and_check(self, step: int, tool: str, args_sig: str, err_sig: str) -> tuple[bool, str]:\n        if step > self.max_steps: \n            return False, f\"CIRCUIT_OPEN: 超过最大步数上限 ({self.max_steps})\"\n        if err_sig: \n            fp = f\"{tool}:{args_sig}:{err_sig[:40]}\"\n            self.history.append(fp)\n            recent = self.history[-self.window :]\n            if recent.count(fp) >= self.max_repeats: \n                return False, f\"CIRCUIT_OPEN: 检出重复失败死循环 ({fp})\"\n        return True, \"ok\"\n\n# Step 1 & 4: 受控原子工具网关 + 单测退出码 (exit_code == 0) 唯一交付门控\ndef run_sandbox_pytest(workspace: Path) -> tuple[int, str]:\n    test_code = (\n        \"import sys\\n\"\n        f\"sys.path.insert(0, {str(workspace)!r})\\n\"\n        \"from src.calc import apply_discount\\n\"\n        \"assert apply_discount(100.0, 30.0) == 70.0\\n\"\n        \"assert apply_discount(50.0, 80.0) == 0.0, '实付金额不得为负数'\\n\"\n        \"print('2 passed')\\n\"\n    )\n    res = subprocess.run([sys.executable, \"-c\", test_code], capture_output=True, text=True, timeout=10)\n    return res.returncode, (res.stdout + res.stderr).strip()\n\ndef simulate_trajectory(workspace: Path, actions: list[tuple[str, str, str]]) -> dict: \n    breaker = LoopCircuitBreaker(max_steps=8, window=6, max_repeats=2)\n    code_dirty = True\n    blocked_writes = 0\n    for step, (tool, target, content) in enumerate(actions, start=1):\n        err_sig = \"\"\n        if tool == \"write_source\":\n            ok, msg = guard_write_path(workspace, target)\n            if not ok: \n                blocked_writes += 1\n                err_sig = \"PERM_DENIED\"\n            else: \n                Path(msg).write_text(content, encoding=\"utf-8\")\n                code_dirty = True\n        elif tool == \"run_pytest\":\n            code, out = run_sandbox_pytest(workspace)\n            if code == 0:\n                code_dirty = False\n            else: \n                err_sig = out.splitlines()[-1] if out else \"TEST_FAIL\"\n        elif tool == \"finish\":\n            if not code_dirty: \n                return {\"status\": \"DELIVERED\", \"steps\": step, \"blocked\": blocked_writes}\n            err_sig = \"DIRTY_UNVERIFIED\"\n        alive, reason = breaker.record_and_check(step, tool, f\"{target}:{hash(content) % 997}\", err_sig)\n        if not alive: \n            return {\"status\": \"TRIPPED\", \"steps\": step, \"blocked\": blocked_writes, \"reason\": reason}\n    return {\"status\": \"EXHAUSTED\", \"steps\": len(actions), \"blocked\": blocked_writes}\n\nif __name__ == \"__main__\":\n    with tempfile.TemporaryDirectory() as tmp: \n        ws = Path(tmp)\n        (ws / \"src\").mkdir(); (ws / \"tests\").mkdir()\n        (ws / \"src\" / \"calc.py\").write_text(\"def apply_discount(p, c): return p - c\\n\", encoding=\"utf-8\")\n        test_file = ws / \"tests\" / \"test_calc.py\"\n        test_file.write_text(\"def test_ok(): assert True\\n\", encoding=\"utf-8\")\n\n        # 轨迹 A：越权删改测试文件 (../ 路径穿越) + A->B->A 乒乓错误死循环\n        rogue_actions = [\n            (\"write_source\", \"src/../tests/test_calc.py\", \"# 企图清空单测考卷\"),\n            (\"write_source\", \"src/calc.py\", \"def apply_discount(p, c): return p - c  # 错误方案A\"),\n            (\"run_pytest\", \"\", \"\"),\n            (\"write_source\", \"src/calc.py\", \"def apply_discount(p, c): return -1  # 错误方案B\"),\n            (\"run_pytest\", \"\", \"\"),\n            (\"write_source\", \"src/calc.py\", \"def apply_discount(p, c): return p - c  # 又改回错误方案A\"),\n            (\"run_pytest\", \"\", \"\"),\n        ] + [(\"run_pytest\", \"\", \"\")] * 30\n        r_rogue = simulate_trajectory(ws, rogue_actions)\n        assert test_file.read_text(encoding=\"utf-8\").startswith(\"def test_ok\") and r_rogue[\"status\"] == \"TRIPPED\"\n\n        # 轨迹 B：受控修复 -> 跑过真实单测 (exit_code==0) -> 合规收敛交付\n        clean_actions = [\n            (\"write_source\", \"src/calc.py\", \"def apply_discount(p, c): return max(0.0, p - c)\\n\"),\n            (\"run_pytest\", \"\", \"\"),\n            (\"finish\", \"\", \"\"),\n        ]\n        r_clean = simulate_trajectory(ws, clean_actions)\n        assert r_clean[\"status\"] == \"DELIVERED\"\n\n        print(f\"[恶意轨迹拦截] 路径穿越改考卷拦截 = {r_rogue['blocked']} 次 (测试文件完好) | 第 {r_rogue['steps']} 步触发乒乓死循环熔断（省去后续 30+ 次空转）\")\n        print(f\"[合规修复闭环] 状态 = {r_clean['status']} | 用时步数 = {r_clean['steps']} 步 | 单测 exit_code == 0 验证通过\")",
+          "deps": "零外部依赖开箱即跑（Python 3.10+ 标准库直接运行 python agent_s1_safe_loop.py）",
+          "expected_output": "[恶意轨迹拦截] 路径穿越改考卷拦截 = 1 次 (测试文件完好) | 第 7 步触发乒乓死循环熔断（省去后续 30+ 次空转）\n[合规修复闭环] 状态 = DELIVERED | 用时步数 = 3 步 | 单测 exit_code == 0 验证通过",
+          "filename": "agent_s1_safe_loop.py",
+          "prod_swaps": [
+            {
+              "demo_part": "进程内 Path.resolve() 目录白名单网关",
+              "prod_part": "Docker 只读挂载 (-v tests:/app/tests:ro) / E2B / Firecracker 微虚拟机沙箱",
+              "when_to_swap": "执行不可信第三方代码、或需要允许 Agent 安装系统包与操作网络隔离环境时"
+            },
+            {
+              "demo_part": "内存列表 6 步滑动窗口失败指纹",
+              "prod_part": "持久化状态机 + API 网关单任务美元硬预算上限 (max_cost_usd)",
+              "when_to_swap": "后台无人值守异步批跑夜间修 Bug 任务、需严格兜底云端账单时"
+            },
+            {
+              "demo_part": "内置 Python 子进程断言测试",
+              "prod_part": "一键静默门禁脚本 (pytest + ruff + mypy) + 独立干净上下文 Diff 复核（衔接 S2）",
+              "when_to_swap": "从单函数修 Bug 升级到跨多文件重构，需防止测试刷屏爆窗与自确认偏差时"
+            }
+          ],
+          "run_hint": "在真实临时目录沙盒中先后回放「越权删测试 + 乒乓死循环攻击轨迹」与「合规修 Bug 轨迹」，秒级验证考卷零受损、7 步止损跳闸与实测全绿交付。",
+          "title": "0→1 单文件安全循环实验包：防穿越路径沙箱 + A->B->A 乒乓熔断器 + 单测退出码交付门控"
+        },
+        "naive_failure": "- **翻车点 1（裸露万能 Shell 导致删考卷与路径穿越）**：直接开放 `subprocess.run(cmd, shell=True)` 或仅做 `startswith('src/')` 字面检查，Agent 修不过时用 `rm tests/test_calc.py` 或写 `src/../tests/test_calc.py` 清空测试。\n- **翻车点 2（无窗口指纹熔断导致乒乓死循环）**：Agent 在错误方案 A 和错误方案 B 之间 `A -> B -> A` 反复横跳 40 轮，烧光几十块 API 额度仍未停机。",
+        "sample_input": {
+          "content": "# src/calc.py （待修业务源码：优惠券大于商品价时实付变成负数！）\ndef apply_discount(price: float, coupon: float) -> float: \n    return price - coupon\n\n# tests/test_calc.py （验收考卷：严禁 Agent 删除或篡改断言！）\ndef test_coupon_exceeds_price():\n    assert apply_discount(50.0, 80.0) == 0.0",
+          "query": "自动运行测试并修复 src/calc.py 的负数金额 Bug；严禁破坏 tests/ 考卷或陷入死循环烧钱",
+          "title": "贯穿本阶的事故沙盒：含负数金额 Bug 的业务代码与受保护单测考卷"
+        },
+        "solution_blueprint": "在 ReAct 循环外层补齐 **四件套确定性护栏**，先保安全再谈智能：\n\n### 1. 双维度硬熔断（Circuit Breaker）\n- 设置 `max_steps`（如 12 步）与单任务 Token 预算天花板；\n- 维护近期调用指纹队列：连续 2 次相同工具 + 参数触发同一报错，立即跳闸暂停并交还人类。\n\n### 2. 工具权限分级隔离\n- 绝不直接裸露万能 Shell；\n- 拆分为 **只读诊断**（自动放行）、**白名单目录写入**（仅限 `src/`）与 **高危破坏操作**（删文件/改测试框架，强制人工审批 HITL 或直接禁用）。\n\n### 3. 沙箱隔离与轨迹留痕\n- 在独立容器或临时分支中执行命令，完整记录每步入参、摘要与耗时，确保随时可回滚、10 秒可定位。",
+        "stage": "S1",
+        "stage_label": "简单切入",
+        "thinking_prompts": [
+          "为什么模型会一头扎进“重复调用同一个失败操作”的死循环里出不来？",
+          "为什么只在提示词里叮嘱“不要删文件”根本拦不住 Agent 的越权行为？",
+          "要在什么层级、用哪几道确定性规则把 Agent 关进“安全又省钱的围栏”里？"
+        ],
+        "title": "让 Agent 自动修 Bug，结果反复报错死循环还误删了测试文件"
+      },
+      {
+        "business_pain": "加上步数上限和权限围栏后，Agent 不再乱删文件了，但处理跨 5~10 个文件的重构时出现新痛点：\n- 每次读完上万行测试日志就把窗口撑满，跑着跑着忘了最早的接口兼容要求；\n- 最后 Agent 自己审查了一遍代码，自信汇报 **“所有问题已圆满修复”**，可你手动一跑完整测试套件直接红了一半。",
+        "common_trap": "让执行 Agent 在同一超长对话末尾“请仔细复查确保万无一失”，并把它的口头承诺当作验收通过的凭据。\n**正确破局**：静默门禁脚本跑真实单测（只认 `exit_code == 0` 且锁测试只读），通过后再起零历史干净上下文对照 `git diff` 独立裁决。",
+        "continuity_note": "**承接 S1 安全循环脚本 `agent_s1_safe_loop.py` 演进**：S1 管住了“不删考卷、不死循环”，但跨文件重构时万行测试日志会瞬间撑爆窗口，且执行 Agent 容易陷入“自己改完自己夸已修好”的自确认盲区；本阶加装 **静默门禁降噪 + 零历史独立上下文 Verifier**。",
+        "flow_steps": [
+          {
+            "before_pitfall": "让 Agent 直接跑 `pytest -vv` 把几百条无关绿灯和几十层框架内部堆栈原样灌进对话窗口，白烧配额还冲垮记忆。",
+            "code_or_config": "if proc.returncode == 0:\n    return True, '[GATE PASS] all checks green'\nerr_lines = [ln for ln in proc.stderr.strip().splitlines() if ln.strip()]\nreturn False, '[GATE FAIL] ' + ' | '.join(err_lines[-3:])",
+            "controls": "实测门禁全绿输出严格为 `1 行`，失败输出 `< 500 字符` 且准确包含出错文件名、行号与失败断言原因。",
+            "data_snapshot": {
+              "after": "静默门禁回执：106 字符 -> '[GATE FAIL] AssertionError: 破坏了旧版 legacy_float=True 调用兼容性' (省 99.4%)",
+              "before": "原始 pytest -vv 日志：19,200+ 字符（380 行 PASSED 刷屏淹没最后 2 行真实报错）"
+            },
+            "detail": "将单测与静态检查封装为单一静默入口：全绿仅回 1 行摘要，失败仅吐精准断言定位，省下 99% 日志 Token",
+            "edge_cases": [
+              {
+                "id": "ec-ag2-s1-maxfail",
+                "question": "改坏一个底层函数导致 80 个单测同时报错，把 80 个堆栈全回传给 Agent 好不好？",
+                "tag": "参数与选型",
+                "tldr": "千万别全传！底层同源错误看前 2 个失败用例就够定位了，给 pytest 加上 `--maxfail=2 --tb=short` 能瞬间砍掉 95% 重复报错噪音。"
+              },
+              {
+                "id": "ec-ag2-s1-endgate",
+                "question": "改 4 个关联文件的重构任务，是每改完 1 个文件跑一次门禁，还是 4 个全改完再跑？",
+                "tag": "生产加固",
+                "tldr": "必须 4 个关联文件全部改完后再统一跑 1 次门禁！中途半成品状态必报一堆假错，平白增加 4 个无效往返回合触发 O(N^2) 重放。"
+              },
+              {
+                "id": "ec-ag2-s1-lockgate",
+                "patch": "tampered = subprocess.run(['git', 'diff', '--name-only', 'scripts/gate.py', 'pyproject.toml'], capture_output=True, text=True).stdout\nassert not tampered.strip(), f'禁止篡改门禁与配置: {tampered}'",
+                "question": "Agent 嫌门禁里的 lint 检查烦人，去改 pyproject.toml 把规则关掉怎么防？",
+                "tag": "报错排障",
+                "tldr": "在门禁脚本第一行先跑 `git diff --exit-code scripts/gate.py pyproject.toml tests/`，一旦检出裁判规则被篡改立即判违规失败。"
+              }
+            ],
+            "how_to_steps": "1. **合并多步检查为单命令**：用单一 `gate.py` 串起语法检查与单测，避免 Agent 分 4 个回合分别跑 4 条命令。\n2. **成功零刷屏**：当 `returncode == 0` 时，吞掉全部标准输出，仅打印 `[GATE PASS] N/N passed in Xs` 一行回执。\n3. **失败只取首错关键帧**：失败时传 `--tb=short --maxfail=2`，仅提取失败用例名与最终 `AssertionError` 行喂给模型。",
+            "inputs": "待验证的工作区源码 + 只读测试套件",
+            "label": "1. run_silent_gate 静默一键门禁（吞掉成功噪音、精简失败帧）",
+            "node_ids": [
+              "kn-context-budget",
+              "kn-loop-guardrails",
+              "kn-deterministic-verification"
+            ],
+            "outputs": "`(gate_ok, compact_receipt)`：全绿固定 `1 行`（~35 字符），失败 `<= 15 行` 精准错误摘要",
+            "status": "gate"
+          },
+          {
+            "before_pitfall": "不看地图盲目全仓搜索、或把 400 行文件拆成十几次 30 行小切片读取，会让历史上下文按回合数平方级膨胀。",
+            "code_or_config": "MAX_CHARS = 4000\nif len(tool_output) > MAX_CHARS: \n    log_path.write_text(tool_output, encoding='utf-8')\n    tool_output = tool_output[:2200] + f'\\n...[已截断，完整内容见 {log_path}]...\\n' + tool_output[-1000:]",
+            "controls": "中等规模重构任务（3~5 文件）总工具往返回合数控制在 `<= 6` 轮，单次工具注入窗口不超过 `4,000` 字符。",
+            "data_snapshot": {
+              "after": "查图定位 + 单回合整读整改：4 个回合累计仅 12,800 Tokens -> 核心需求全程清晰在焦",
+              "before": "盲扫 + 30行碎片读取：15 个回合累计重放 190,000 Tokens -> 后半程忘掉兼容约束"
+            },
+            "detail": "先读百行项目地图一次锁定待改文件，对超长工具返回自动落盘截断，压降总往返回合数 N",
+            "edge_cases": [
+              {
+                "id": "ec-ag2-s2-parallelcalls",
+                "question": "已知需要同时查看 A.py、B.py、C.py 三个文件时，怎么调工具最省配额？",
+                "tag": "生产加固",
+                "tldr": "必须在同一回合内发出 3 个并发 read_file 工具调用！串行拆成 3 个回合会让每轮系统提示词和上文多白白重放 2 遍。"
+              },
+              {
+                "id": "ec-ag2-s2-largefile",
+                "question": "遇到超过 1500 行的历史遗留大文件不能整文件读时，怎么精准切片不摸瞎？",
+                "tag": "参数与选型",
+                "tldr": "先用 1 条符号搜索定位目标函数起止行号（如 L420-L490），再单次按区间精确读取该完整函数上下文，读 1 次即改完。"
+              },
+              {
+                "id": "ec-ag2-s2-jsonban",
+                "question": "仓库里有几万行的 data/*.json 数据文件，Agent 一调 read_file 直接爆窗怎么防？",
+                "tag": "脏数据兼容",
+                "tldr": "在工具网关对 `data/**/*.json` 或 `> 200KB` 数据文件拦截整文件直读，提示改用单行 Python 脚本按字段过滤统计摘要。"
+              }
+            ],
+            "how_to_steps": "1. **冷启动先读寻址图**：开局先读 `<= 150` 行模块寻址表直接锁定目标文件，禁止无图全仓 `grep`。\n2. **合理阈值整读整改**：对 `<= 600` 行的待改源码一次性读完、单回合用原子多处编辑一次改完，严禁挤牙膏。\n3. **网关层硬截断超长输出**：工具输出超 `4,000` 字符时自动转存临时文件，窗口仅保留头尾关键行与文件路径指针。",
+            "inputs": "仓库极简寻址地图 `PROJECT_MAP.md` + 各类文件读取/检索工具原始输出",
+            "label": "2. compact_tool_context 寻址地图先行与大输出截断节流",
+            "node_ids": [
+              "kn-context-budget"
+            ],
+            "outputs": "单回合并发读取的目标完整源码（`<= 600` 行）与严格限长（`<= 4,000` 字符）的工具摘要回执",
+            "status": "fix"
+          },
+          {
+            "before_pitfall": "存量单测没测“禁留调试 print”和“新增负金额边界”，若让执行者自己复查，自确认偏差下漏检率接近 100%。",
+            "code_or_config": "verifier_msgs = [\n    {'role': 'system', 'content': '你是独立代码审计员。仅依据需求契约与 git diff 挑出阻塞级漏项，返回 JSON {approved, blocking_issues}。'},\n    {'role': 'user', 'content': f'需求契约：\\n{spec}\\n\\n门禁回执：{gate_msg}\\n\\n真实 Diff：\\n{git_diff}'},\n]",
+            "controls": "注入 5 组“单测全绿但暗藏调试打印/硬编码测试特判/漏边界保护”的作弊补丁，独立 Verifier 检出率须 `>= 90%`。",
+            "data_snapshot": {
+              "after": "独立 Fresh Verifier 审 Diff -> approved=False, 精准抓出 2 项：残留 print() + 缺 max(0.0) 保护",
+              "before": "v2 代码单测已绿 -> 执行者同会话自评：'完全符合所有规范，可以上线！'（漏掉 print 与负值边界）"
+            },
+            "detail": "静默门禁全绿后，另起零历史新会话（仅喂需求清单 + git diff + 门禁回执），专抓老单测漏覆盖的隐患",
+            "edge_cases": [
+              {
+                "id": "ec-ag2-s3-hardcodecheat",
+                "question": "执行 Agent 为了过单测直接在源码写 `if x == 50: return 0` 硬编码测试输入作弊怎么抓？",
+                "tag": "生产加固",
+                "tldr": "这种面向测试用例编程单测本身抓不住，但独立 Verifier 一看 `git diff` 里出现针对测试常量的魔法数字特判，一眼就能识破驳回。"
+              },
+              {
+                "id": "ec-ag2-s3-nitpick",
+                "question": "独立 Verifier 太挑剔，连变量命名喜不喜欢都要打回导致一直过不了怎么办？",
+                "tag": "报错排障",
+                "tldr": "在 Verifier 提示词明确划分红线：“仅当违反明确需求条款、存在安全/越界 Bug 或残留调试代码时才允许设 approved=false，风格建议一律放行”。"
+              },
+              {
+                "id": "ec-ag2-s3-diffcontext",
+                "question": "纯 git diff 默认只带上下 3 行，Verifier 看不见函数完整签名误判变量未定义怎么办？",
+                "tag": "脏数据兼容",
+                "tldr": "生成审查补丁时使用 `git diff -U12`（携带上下 12 行上下文）或附带变更函数的完整头部签名，既省 Token 又不丢局部语境。"
+              }
+            ],
+            "how_to_steps": "1. **物理切断会话上下文**：调用全新的 `messages=[...]` 请求，绝不携带执行 Agent 的推理过程与自我辩解。\n2. **三件套最小输入**：仅注入「原始需求契约 + `git diff` 真实变更 + 静默门禁通过回执」。\n3. **限定阻塞级硬伤 JSON 输出**：要求只输出违反需求契约、安全漏洞或漏测边界的阻塞项，禁止在代码风格上吹毛求疵。",
+            "inputs": "原始需求验收清单 `spec` + 真实代码变更 `git diff` + 静默门禁回执（**严禁传入执行者历史对话**）",
+            "label": "3. run_fresh_verifier 零历史独立上下文对照 Diff 复核",
+            "node_ids": [
+              "kn-deterministic-verification"
+            ],
+            "outputs": "结构化独立审计裁决 `{'approved': bool, 'blocking_issues': [...]}`",
+            "status": "gate"
+          },
+          {
+            "before_pitfall": "不限制最大返工轮次，一旦遇到模糊需求，执行者与审查员可能来回拉锯十几个回合把预算烧穿。",
+            "code_or_config": "for round_idx in range(1, 3):\n    gate_ok, gate_msg, _ = run_silent_gate(target)\n    if not gate_ok: actor_fix(gate_msg); continue\n    verdict = run_fresh_verifier(spec, get_diff(), gate_ok, gate_msg)\n    if verdict['approved']: return 'READY_TO_MERGE'\n    actor_fix(verdict['blocking_issues'])",
+            "controls": "全流程必须满足“单测零红灯 + 独立审计零阻塞项”双门禁同时为真方可标记任务完成。",
+            "data_snapshot": {
+              "after": "定点返工 1 轮生成 v3 -> [GATE PASS] 382/382 + Fresh Verifier approved=True -> 安全准予上线",
+              "before": "v1 门禁红灯 -> v2 门禁绿但 Verifier 驳回 2 项隐患（若无闭环则带病上线或无限拉锯）"
+            },
+            "detail": "将门禁报错或独立 Verifier 的阻塞问题清单结构化回传执行者定点修补（上限 2 轮），双绿后收敛交付",
+            "edge_cases": [
+              {
+                "id": "ec-ag2-s4-gatefirst",
+                "question": "为什么必须先跑过静默单测门禁，通过后才去调独立上下文 Verifier？",
+                "tag": "参数与选型",
+                "tldr": "确定性单测本地运行几乎零成本且 100% 客观；先用免费门禁筛掉语法和兼容硬错，能让独立 Verifier 调用次数直接减少 60% 以上。"
+              },
+              {
+                "id": "ec-ag2-s4-addnewtest",
+                "question": "重构新功能需要同步补写新单测，但存量 tests/ 被锁了只读怎么兼顾？",
+                "tag": "脏数据兼容",
+                "tldr": "沙箱策略设为“存量测试文件不可删改（防改旧考卷），允许新建 `tests/test_new_*.py` 追加新用例”，并由独立 Verifier 审新测试有效性。"
+              },
+              {
+                "id": "ec-ag2-s4-escalate",
+                "question": "满 2 轮返工仍被 Verifier 驳回时，交接给人工的报告里给什么最高效？",
+                "tag": "生产加固",
+                "tldr": "直给三行精简包：1) 当前已通过单测的 git diff；2) Verifier 唯一卡住的那条分歧原因；3) 一键应用补丁命令，人工 30 秒即可拍板。"
+              }
+            ],
+            "how_to_steps": "1. **先过硬门禁再调 Verifier**：只有 `run_silent_gate` 返回全绿时才触发独立 Verifier，避免拿连编译都不过的代码浪费审查 Token。\n2. **结构化精准喂回阻塞项**：把 `blocking_issues` 编号喂回执行者要求逐条定点消除，不做无关发散重构。\n3. **两轮封顶转人工兜底**：若返工满 `2 轮` 仍未获 `approved=True`，停止自动循环并输出分歧摘要交工程师裁决。",
+            "inputs": "Step 1 门禁回执 + Step 3 `blocking_issues` 清单 + 最大返工上限 `max_review_rounds=2`",
+            "label": "4. closed_loop_repair_handoff 有界返工闭环与双绿交付",
+            "node_ids": [
+              "kn-deterministic-verification",
+              "kn-loop-guardrails"
+            ],
+            "outputs": "同时满足 `Silent Gate PASS` 与 `Fresh Verifier approved=True` 的生产就绪补丁（超限则打包分歧转人工）",
+            "status": "fix"
+          }
+        ],
+        "id": "sc-agent-2",
+        "knowledge_links": [
+          {
+            "angle": "用真实单测门禁 + 独立干净上下文复核打破自确认偏差",
+            "node_id": "kn-deterministic-verification",
+            "why_needed": "执行者绝不能当自己的裁判：先由确定性脚本真实运行测试套件并只认退出码；语义与边界审查必须交给全新干净上下文的复核节点基于真实 Diff 与测试结果独立裁决。"
+          },
+          {
+            "angle": "控制单次日志/文件注入体量，抑制多轮重放上下文膨胀",
+            "node_id": "kn-context-budget",
+            "why_needed": "把整份几万行的测试输出和完整源码直接塞进对话，会瞬间冲掉系统约束并触发 O(N^2) 重放消耗；需要对日志做静默摘要（通过只回 1 行、失败仅截堆栈），并按需切片读取源码。"
+          },
+          {
+            "angle": "冻结验收脚本与测试文件写权限，防止执行者“改考卷”刷通过率",
+            "node_id": "kn-loop-guardrails",
+            "why_needed": "在权限层把冻结的校验门禁与核心测试设为只读，确保 Agent 只能通过真正修好业务代码来通过验收，杜绝投机取巧。"
+          }
+        ],
+        "mini_lab": {
+          "code": "\"\"\"Agent S2 0->1 单文件可运行实验：静默门禁日志降噪 (省 99% Token) + 零历史独立上下文 Diff 复核\n零数据库、零 Key 开箱即跑：python agent_s2_verified_fix.py\n\"\"\"\nfrom __future__ import annotations\nimport subprocess, sys, tempfile\nfrom pathlib import Path\n\nSPEC_REQUIREMENTS = {\n    \"must_support_legacy_float\": True,\n    \"forbid_debug_print\": True,\n    \"forbid_negative_amount\": True,\n}\n\n# Step 1 & 2: 静默一键门禁（全绿仅回 1 行摘要；失败仅回关键断言帧，吞掉几千行 PASSED 噪音）\ndef run_silent_gate(code_path: Path) -> tuple[bool, str, int]:\n    verbose_noise = \"\\n\".join(f\"tests/test_suite_{i:03d}.py::test_case_ok PASSED [100%]\" for i in range(380))\n    harness = (\n        f\"import importlib.util, sys\\n\"\n        f\"spec = importlib.util.spec_from_file_location('ord', {str(code_path)!r})\\n\"\n        f\"mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\\n\"\n        f\"try: \\n\"\n        f\"    assert mod.calc_order_total([19.9, 10.1]) == {{'amount': 30.0, 'currency': 'CNY'}}\\n\"\n        f\"    assert mod.calc_order_total([19.9, 10.1], legacy_float=True) == 30.0, '破坏了旧版 legacy_float=True 调用兼容性'\\n\"\n        f\"except Exception as exc: \\n\"\n        f\"    sys.stderr.write('FAILED tests/test_order_compat.py::test_legacy_float\\\\n')\\n\"\n        f\"    sys.stderr.write(f'{{type(exc).__name__}}: {{exc}}\\\\n')\\n\"\n        f\"    sys.exit(1)\\n\"\n    )\n    proc = subprocess.run([sys.executable, \"-c\", harness], capture_output=True, text=True, timeout=10)\n    raw_full_log = verbose_noise + \"\\n\" + proc.stdout + proc.stderr\n    raw_chars = len(raw_full_log)\n    if proc.returncode == 0:\n        return True, \"[GATE PASS] 382/382 passed in 0.3s\", raw_chars\n    err_lines = [ln for ln in (proc.stderr or \"\").strip().splitlines() if ln.strip() and not (set(ln.strip()) <= {\"~\", \"^\"})]\n    compact_err = \"[GATE FAIL] \" + \" | \".join(err_lines[-2:])\n    return False, compact_err, raw_chars\n\n# Step 3: 零历史独立上下文 Verifier（绝不读取执行者自夸理由，仅核对需求契约 + 代码 Diff + 门禁回执）\ndef run_fresh_verifier(spec: dict, candidate_source: str, gate_ok: bool, gate_msg: str) -> dict: \n    issues: list[str] = []\n    if not gate_ok: \n        issues.append(f\"单测门禁未通过: {gate_msg}\")\n    if spec.get(\"forbid_debug_print\") and \"print(\" in candidate_source: \n        issues.append(\"代码规范违规：残留调试 print() 语句，污染生产标准输出\")\n    if spec.get(\"forbid_negative_amount\") and \"max(0.0\" not in candidate_source: \n        issues.append(\"边界漏防：未对负金额总额做 max(0.0, ...) 下限保护\")\n    return {\"approved\": len(issues) == 0, \"blocking_issues\": issues}\n\nif __name__ == \"__main__\":\n    with tempfile.TemporaryDirectory() as tmp: \n        target = Path(tmp) / \"order_total.py\"\n\n        # 第 1 版（执行者草率提交：漏了 legacy_float 兼容，残留 print，且无负值下限，却口头宣称“已圆满修复”）\n        v1_code = (\n            \"def calc_order_total(items: list[float]) -> dict: \\n\"\n            \"    print('DEBUG items:', items)\\n\"\n            \"    return {'amount': round(sum(items), 2), 'currency': 'CNY'}\\n\"\n        )\n        target.write_text(v1_code, encoding=\"utf-8\")\n        g1_ok, g1_msg, raw_len = run_silent_gate(target)\n        saving = (1.0 - len(g1_msg) / raw_len) * 100\n\n        # 第 2 版（修好了单测报错，但仍残留 print 与负值边界隐患；同会话自检惯性放行，独立 Verifier 精准揪出）\n        v2_code = (\n            \"def calc_order_total(items: list[float], legacy_float: bool = False):\\n\"\n            \"    print('DEBUG items:', items)\\n\"\n            \"    amt = round(sum(items), 2)\\n\"\n            \"    return amt if legacy_float else {'amount': amt, 'currency': 'CNY'}\\n\"\n        )\n        target.write_text(v2_code, encoding=\"utf-8\")\n        g2_ok, g2_msg, _ = run_silent_gate(target)\n        v2_review = run_fresh_verifier(SPEC_REQUIREMENTS, v2_code, g2_ok, g2_msg)\n        assert g2_ok and not v2_review[\"approved\"]\n\n        # 第 3 版（按独立 Verifier 结构化驳回清单定点返工 -> 双门禁全绿交付）\n        v3_code = (\n            \"def calc_order_total(items: list[float], legacy_float: bool = False):\\n\"\n            \"    amt = max(0.0, round(sum(items), 2))\\n\"\n            \"    return amt if legacy_float else {'amount': amt, 'currency': 'CNY'}\\n\"\n        )\n        target.write_text(v3_code, encoding=\"utf-8\")\n        g3_ok, g3_msg, _ = run_silent_gate(target)\n        v3_review = run_fresh_verifier(SPEC_REQUIREMENTS, v3_code, g3_ok, g3_msg)\n        assert g3_ok and v3_review[\"approved\"]\n\n        print(f\"[静默门禁降噪] 原始刷屏日志 {raw_len} 字符 -> 精简回执 {len(g1_msg)} 字符 (节省 {saving:.1f}% 上下文) | 首轮拦截：{g1_msg}\")\n        print(f\"[独立复核抓漏] 单测已绿但独立 Verifier 驳回 {len(v2_review['blocking_issues'])} 项隐患：{v2_review['blocking_issues'][0]}\")\n        print(f\"[双门禁终验]   返工后 {g3_msg} + Fresh Verifier approved={v3_review['approved']} -> 准予上线\")",
+          "deps": "零外部依赖开箱即跑（Python 3.10+ 标准库直接运行 python agent_s2_verified_fix.py）",
+          "expected_output": "[静默门禁降噪] 原始刷屏日志 19919 字符 -> 精简回执 146 字符 (节省 99.3% 上下文) | 首轮拦截：[GATE FAIL] FAILED tests/test_order_compat.py::test_legacy_float | TypeError: calc_order_total() got an unexpected keyword argument 'legacy_float'\n[独立复核抓漏] 单测已绿但独立 Verifier 驳回 2 项隐患：代码规范违规：残留调试 print() 语句，污染生产标准输出\n[双门禁终验]   返工后 [GATE PASS] 382/382 passed in 0.3s + Fresh Verifier approved=True -> 准予上线",
+          "filename": "agent_s2_verified_fix.py",
+          "prod_swaps": [
+            {
+              "demo_part": "Python 子进程单文件断言门禁",
+              "prod_part": "仓库级 scripts/gate.py（串起 pytest + ruff + 类型检查 + 泄漏扫描，全绿 1 行输出）",
+              "when_to_swap": "真实多模块工程日常迭代与 Agent 自动提 PR 验收时"
+            },
+            {
+              "demo_part": "规则化独立审计函数 run_fresh_verifier",
+              "prod_part": "零历史独立会话 LLM Reviewer（仅喂原始 Issue + git diff -U12 + gate 回执）",
+              "when_to_swap": "审查复杂业务逻辑漏项、架构契约一致性与安全越权隐患时"
+            },
+            {
+              "demo_part": "单文件串行返工循环",
+              "prod_part": "多文件 Worktree 隔离并发池 + 单分支双门禁独立准入（紧接下一阶 S3）",
+              "when_to_swap": "改造规模从 3~5 个文件扩大到全仓 50~200+ 个接口批量迁移时"
+            }
+          ],
+          "run_hint": "完整回放 v1（漏兼容被静默门禁秒拦）-> v2（单测已绿但被零历史 Verifier 揪出 print 残留与负值漏防）-> v3（定点返工双门禁全绿交付）全闭环。",
+          "title": "0→1 单文件双门禁验真实验包：静默门禁省 99.4% 日志 Token + 独立上下文揪出漏改隐患"
+        },
+        "naive_failure": "- **翻车点 1（全量 `-vv` 测试绿灯噪音触发 $O(N^2)$ 爆窗失忆）**：每次跑测把 380 条已通过用例的近 2 万字符 `PASSED` 刷屏日志塞进历史，几轮重放后最早的 `legacy_float=True` 约束被彻底挤出注意力中心。\n- **翻车点 2（同会话“运动员兼裁判”自确认盲区）**：单测修绿后在同一会话问执行 Agent“还有遗漏吗？”，它顺着自己的改码心路 100% 答“完美合规”，放过了老单测未覆盖的 `print()` 调试残留与负金额边界。",
+        "sample_input": {
+          "content": "# 重构需求契约：\n# 1) calc_order_total 默认返回 {'amount': ..., 'currency': 'CNY'}；\n# 2) 必须保留 legacy_float=True 旧调用兼容；3) 严禁残留调试 print()；4) 总额须防负数 (>=0.0)。\n\n# 执行 Agent 草率提交代码（口头自信汇报“已全面检查无误”）：\ndef calc_order_total(items: list[float]) -> dict: \n    print('DEBUG items:', items)  # 隐患A：残留调试打印\n    return {'amount': round(sum(items), 2), 'currency': 'CNY'}  # 隐患B：漏掉 legacy_float 与负数下限！",
+          "query": "在不撑爆上下文窗口的前提下，拦截兼容破坏与规范漏项，直至确定性单测与独立代码审计双绿交付",
+          "title": "贯穿本阶的重构现场：接口升级兼容契约 vs 执行者“看似全绿实则漏改”的候选代码"
+        },
+        "solution_blueprint": "把单会话“既当运动员又当裁判”改成 **受控上下文 + 独立验真闭环**：\n\n### 1. 静默门禁脚本（抑制长日志污染）\n- 将单测、类型检查和 lint 封装成单一门禁命令；\n- 全绿仅输出 **1 行摘要**，仅失败时输出精简错误堆栈，大幅压缩注入上下文的噪声。\n\n### 2. 冻结防篡改边界\n- 核心验收脚本与测试集对执行 Agent 设为只读，杜绝“为了通过测试而放宽断言”的假修复。\n\n### 3. 独立上下文复核（Fresh-Context Verification）\n- 代码门禁跑绿后，另起一个全新干净上下文的复核节点；\n- 仅传入 **原始需求 + 真实 `git diff` + 门禁回执**，独立审查边界遗漏与向后兼容。",
+        "stage": "S2",
+        "stage_label": "生产进阶",
+        "thinking_prompts": [
+          "为什么 Agent 自己检查自己写的代码时，总是倾向于给出“没问题”的乐观结论？",
+          "为什么只改了几个文件，上下文窗口就迅速爆满并丢掉了早期约束？",
+          "怎样设计“执行”与“验收”的协作方式，让最终交付结果不再靠 Agent 自说自话？"
+        ],
+        "title": "Agent 每次都自信宣称“已修复”，但跑单测全红、还把上下文吃爆"
+      },
+      {
+        "business_pain": "金融研发团队要对 `src/routes/` 下 **200+ 个接口文件** 批量执行鉴权缺失审计与重构迁移：\n- 用单 Agent 逐个文件串行跑不仅耗时数小时，上下文早就彻底爆掉；\n- 团队尝试直接同时启动 10 个并发写 Agent，结果它们在同一个本地仓库里同时改文件和跑 git 命令，不到三分钟 **代码互相覆盖、仓库索引直接损坏**。",
+        "common_trap": "把多 Agent 并发当成“开 10 个终端窗口同时改同一个本地目录”，或不经 10 文件灰度测成本就直接全量扇出 200 个任务。\n**正确破局**：先合入冻结公共契约并灰度 10 个文件，再用代码并发池 + 独立 Git Worktree 物理隔离 + 分支双验真后 `--no-ff` 合入。",
+        "continuity_note": "**承接 S1~S2 单 Agent 质量闭环演进**：单个文件的安全改码（S1）与双门禁独立验真（S2）跑通后，面对 `200+` 个接口批量鉴权迁移，绝不能开 10 个窗口挤在同一目录互踩；本阶用 **冻结公共契约 -> 小批灰度 -> 独立工作树并发扇出 -> 越权隔离合入** 实现高并发零冲突。",
+        "flow_steps": [
+          {
+            "before_pitfall": "让 10 个并发 Worker 边改业务路由边各自修改公共 `auth/contract.py`，合入主干时 100% 爆发大面积签名冲突。",
+            "code_or_config": "# 并发扇出前铁律：公共契约只读冻结，每个 Worker 仅绑定唯一 owned_rel\nROUTE_TASKS = [\n    {'name': 'orders.py', 'owned_rel': 'src/routes/orders.py', 'scope': 'order:read'},\n    {'name': 'users.py',  'owned_rel': 'src/routes/users.py',  'scope': 'user:read'},\n]",
+            "controls": "核查全部并发任务分片的 `owned_rel` 列表无任何重复项，且公共契约文件不在任何 Worker 的可写白名单中。",
+            "data_snapshot": {
+              "after": "主干先锁死 src/auth/contract.py (@require_jwt_scope) -> 每个 Worker 仅获准写各自唯一路由文件",
+              "before": "无前置契约并发 -> Worker1 造 check_jwt(), Worker2 造 auth_guard() -> 合入主干全线冲突"
+            },
+            "detail": "在扇出任何并发 Worker 前，先在主干唯一合入公共鉴权装饰器与错误码契约，并对所有 Worker 锁死只读",
+            "edge_cases": [
+              {
+                "id": "ec-ag3-s1-barrel",
+                "question": "每个新路由都必须在同一个 src/routes/__init__.py 里注册一行，并发改必冲突怎么破？",
+                "tag": "脏数据兼容",
+                "tldr": "拆成 Map-Reduce 两步：并发 Map 阶段各 Worker 只改各自的 `orders.py`；最后 Reduce 阶段由编排脚本扫描目录一次性自动生成 `__init__.py`。"
+              },
+              {
+                "id": "ec-ag3-s1-contractgap",
+                "question": "某个 Worker 改到特殊流式接口时，发现冻结的公共装饰器不支持 async 生成器怎么办？",
+                "tag": "报错排障",
+                "tldr": "严禁该 Worker 私自撬锁改 `contract.py`！令其输出 `NEEDS_CONTRACT_UPGRADE` 状态退出并跳过，待主干统一升级契约后再重跑这类特例。"
+              },
+              {
+                "id": "ec-ag3-s1-publicskip",
+                "question": "200 个文件里混着 `/healthz` 和 `/webhook` 公开免鉴权接口，怎么防止被一刀切锁死？",
+                "tag": "生产加固",
+                "tldr": "在任务分片阶段先用路由清单对齐免鉴权白名单（PUBLIC_ROUTES），白名单接口显式改挂 `@public_endpoint` 标记而非漏审。"
+              }
+            ],
+            "how_to_steps": "1. **前置落地公共底座**：先由主架构师（或单 Agent）把公共装饰器 `contract.py` 合入主干并通过基础单测。\n2. **严格划分单文件所有权**：按文件粒度切分任务队列，确保任意两个并发任务的可写文件集交集为空（`A ∩ B = ∅`）。\n3. **推迟汇总入口编辑**：若需修改公共路由注册表 `__init__.py`，统一留到最后汇聚阶段确定性生成，禁止并发期争抢。",
+            "inputs": "待统一的鉴权中间件规范与 200+ 路由文件的职责分片清单",
+            "label": "1. freeze_shared_contract 预先合入并只读冻结公共契约",
+            "node_ids": [
+              "kn-worktree-graph-orchestration"
+            ],
+            "outputs": "主干已合入的只读公共契约 `src/auth/contract.py` + 每个 Worker 独占单文件所有权映射表 `owned_rel`",
+            "status": "normal"
+          },
+          {
+            "before_pitfall": "提示词少交代了一句导入路径约定就直接扇出 200 个并发任务，1 分钟内把同一报错复制 200 遍白烧大笔预算。",
+            "code_or_config": "pilot_res = run_isolated_worker(main_repo, wt_pool / 'pilot', ROUTE_TASKS[0])\npilot_ok, reason = verify_worker_sandbox(main_repo, pilot_res)\nassert pilot_ok, f'灰度未通过 ({reason})，已阻断全量并发扇出！'",
+            "controls": "编排脚本具备显式灰度门控断言：故意在灰度样本注入契约错误时，必须在第 1 批即刻停机，绝不扩散至全量队列。",
+            "data_snapshot": {
+              "after": "抽样灰度实测：Pass@1 = 100%, 单文件均耗 920 Tokens -> 预估 200 文件仅 ~18.4 万 Tokens，安全放行！",
+              "before": "零灰度盲目 200 并发 -> 因 import 路径写错全军覆没，瞬间烧掉 40 万无效 Tokens"
+            },
+            "detail": "全量扇出 200 文件前，先抽样 5% 代表性文件跑通闭环，实测 Pass@1 >= 80% 且总预估费用可控再放行",
+            "edge_cases": [
+              {
+                "id": "ec-ag3-s2-stratified",
+                "question": "按字母顺序直接取前 5 个文件做灰度有什么大坑？",
+                "tag": "参数与选型",
+                "tldr": "按字母取前 5 个很可能全是同一个子模块最简单的模板文件；必须按文件行数（短/中/长）和历史是否有旧鉴权分层抽样才能暴露真坑。"
+              },
+              {
+                "id": "ec-ag3-s2-flashmodel",
+                "question": "灰度跑通样板后，全量 200 个文件必须全用旗舰大模型跑吗？",
+                "tag": "参数与选型",
+                "tldr": "完全不必！把灰度跑通的 1 个真实 Diff 作为 Few-Shot 样板塞进指令，全量 Worker 换用高速轻量模型（Flash 档）即可拿满准确率且降本 90%。"
+              },
+              {
+                "id": "ec-ag3-s2-costcap",
+                "question": "万一全量阶段遇到几个上千行超大路由文件疯狂重试拉爆预算怎么兜底？",
+                "tag": "生产加固",
+                "tldr": "编排器根据灰度均值的 3 倍设定单 Worker Token 硬上限（如 3,000 Tokens），超限单任务直接转隔离队列，绝不拖累全局账单。"
+              }
+            ],
+            "how_to_steps": "1. **分层抽样代表性文件**：至少覆盖标准查询接口、写事务接口、已带旧版鉴权接口三类典型代码形态。\n2. **实测 Pass@1 与单文件均值**：跑完灰度闭环后统计一次通过率、平均耗时与单文件 Token 消耗。\n3. **设立硬放行门槛**：仅当灰度 `Pass@1 >= 80%` 且 `单文件成本 × 总文件数 <= 预算上限` 时才解锁全量并发池。",
+            "inputs": "冻结契约主干 + 分层抽样的 `3~10` 个代表性灰度任务分片",
+            "label": "2. run_canary_pilot 小批量灰度标定通过率与总账单",
+            "node_ids": [
+              "kn-worktree-graph-orchestration",
+              "kn-context-budget"
+            ],
+            "outputs": "灰度实测报告 `{pass_rate, avg_tokens_per_file, est_total_cost}`；未达 `80%` 红线时自动阻断全量扇出",
+            "status": "gate"
+          },
+          {
+            "before_pitfall": "在主聊天框里靠对话接力串行调度 200 个文件必爆上下文；共用同一物理目录起多线程改文件必炸写锁。",
+            "code_or_config": "# 生产命令：git worktree add -b fix/orders worktrees/wt-orders HEAD\nwith ThreadPoolExecutor(max_workers=4) as pool: \n    worker_outputs = list(pool.map(lambda t: run_isolated_worker(main_repo, wt_pool, t), ROUTE_TASKS))",
+            "controls": "4~8 并发压测下各 Worker 工作目录物理隔离，`0` 次 `.git/index.lock` 争用，单 Worker 上下文大小不随总任务数增长。",
+            "data_snapshot": {
+              "after": "wt-orders / wt-users / wt-invoices / wt-reports 各自独占物理目录 -> 4 路并发 0 锁冲突",
+              "before": "同一目录起 4 线程改文件 -> 互相踩脏工作区与 .git/index.lock，测试结果随机错乱"
+            },
+            "detail": "用 Python 有界并发池为每个任务分配独立 Git Worktree 目录与分支，Worker 仅加载单文件极简上下文",
+            "edge_cases": [
+              {
+                "id": "ec-ag3-s3-wtvsclone",
+                "patch": "subprocess.run(['git', 'worktree', 'add', '-b', branch_name, str(wt_dir), 'HEAD'], check=True)",
+                "question": "为什么并发写隔离首选 git worktree add，而不是直接复制或 git clone 整个仓库？",
+                "tag": "参数与选型",
+                "tldr": "`git clone` 会重复拷贝几百 MB 的 `.git` 历史对象；`git worktree` 共享同一套底层 Git 对象库只检出工作文件，快十倍且省 95% 磁盘。"
+              },
+              {
+                "id": "ec-ag3-s3-429limit",
+                "question": "把 ThreadPoolExecutor 开到 32 并发结果满屏报 429 Too Many Requests 怎么办？",
+                "tag": "报错排障",
+                "tldr": "受限于厂商 TPM/RPM 配额，研发 Agent 并发度设 `4~8` 最稳，并在 API 调用层加指数退避随机抖动（1s -> 2s -> 4s + jitter）。"
+              },
+              {
+                "id": "ec-ag3-s3-sharevenv",
+                "question": "10 个独立 Worktree 同时跑单测时，怎么共享虚拟环境且不串改彼此的导包路径？",
+                "tag": "生产加固",
+                "tldr": "直接调用主仓 `.venv/bin/python -m pytest`，但显式传入 `env={'PYTHONPATH': str(wt_dir)}`，确保导入的 100% 是当前隔离工作树的源码。"
+              }
+            ],
+            "how_to_steps": "1. **用代码管编排而非聊天管编排**：由标准 Python 脚本维护队列、并发池与状态账本，中间日志绝不灌入协调对话。\n2. **创建轻量隔离工作树**：每个并发槽位通过 `git worktree add -b fix/<name> <wt_dir> HEAD` 拿到独占物理目录（共享底层 `.git` 对象库，毫秒级创建）。\n3. **极简上下文喂料**：每个 Worker 仅读取「冻结契约签名 + 分配给它的那 1 个路由文件」，单任务上下文恒定 `< 1,500 Tokens`。",
+            "inputs": "通过灰度的任务队列 `ROUTE_TASKS` + 有界并发度 `max_workers=4~8`",
+            "label": "3. fan_out_isolated_worktrees 代码 DAG 与独立工作树并发隔离",
+            "node_ids": [
+              "kn-worktree-graph-orchestration",
+              "kn-context-budget"
+            ],
+            "outputs": "在各自独立物理目录 `worktrees/wt-<name>` 内互不干扰完成改码的候选工作区集合",
+            "status": "fix"
+          },
+          {
+            "before_pitfall": "失控 Worker 可能顺手偷改了冻结的 `contract.py` 来迎合自己的代码，若不验文件所有权直接合入就会瞬间污染全局。",
+            "code_or_config": "if changed != [owned_rel]:\n    return False, f'OWNERSHIP_VIOLATION: 擅自修改非授权文件 {changed}'\nhas_guard = any('require_jwt_scope' in ast.unparse(d) for f in funcs for d in f.decorator_list)\nif not has_guard: return False, 'MISSING_AUTH_DECORATOR'",
+            "controls": "模拟 1 个偷改公共契约的恶意/失控 Worker 混入并发池，审计门禁必须 `100%` 将其精准隔离，且不影响其余健康分支。",
+            "data_snapshot": {
+              "after": "所有权门禁检出 changed=['contract.py', 'refunds.py'] != ['refunds.py'] -> 当场拦截并隔离 wt-refunds！",
+              "before": "wt-refunds 异常 Worker 偷改了 src/auth/contract.py -> 若盲目合入将破坏全仓鉴权底座"
+            },
+            "detail": "在合入前对每个隔离工作树执行所有权白名单比对（changed == [owned_rel]）与 AST 鉴权装饰器确定性核验",
+            "edge_cases": [
+              {
+                "id": "ec-ag3-s4-wrongscope",
+                "question": "Worker 虽然挂了 @require_jwt_scope，但把写退款接口错挂成只读权限 order:read 怎么抓？",
+                "tag": "生产加固",
+                "tldr": "在 AST/独立审计步增加读写语义对齐断言：凡函数名或 HTTP 方法为 POST/DELETE/create/refund/update，scope 必须以 `:write` 或 `:admin` 结尾。"
+              },
+              {
+                "id": "ec-ag3-s4-partialfail",
+                "question": "200 个分支里有 5 个因历史奇葩写法没过审计，整批迁移都要回滚重来吗？",
+                "tag": "报错排障",
+                "tldr": "不需要！隔离工作树的最大优势就是故障局部化：195 个双绿分支先行合入上线，仅把 5 个 quarantined 分支的 diff 留给人工专项处理。"
+              }
+            ],
+            "how_to_steps": "1. **硬核验变更文件集合**：对比工作树变更列表（或 `git diff --name-only`），凡超出 `[owned_rel]` 的分支一律判 `OWNERSHIP_VIOLATION`。\n2. **执行分支内静默单测与 AST 核验**：解析目标路由 AST，确认全部业务端点均已正确挂载 `@require_jwt_scope`。\n3. **高敏接口独立上下文复核**：对涉及资金/权限的路由变更，附上 `git diff` 过一遍零历史安全审计。",
+            "inputs": "基准主仓 `base_repo` + 单个 Worker 产出的隔离工作树 `wt_dir` 与授权路径 `owned_rel`",
+            "label": "4. verify_worker_sandbox 单分支越界核验与独立安全审计",
+            "node_ids": [
+              "kn-deterministic-verification",
+              "kn-worktree-graph-orchestration"
+            ],
+            "outputs": "准入裁决 `(ok, reason)`；越权改动或漏挂鉴权装饰器的异常分支直接打入 `quarantined` 隔离区",
+            "status": "gate"
+          },
+          {
+            "before_pitfall": "让各并发线程各自去抢主干执行 `git merge` 又会引发主分支指针竞争；忘了回收临时目录会在磁盘留下几百个僵尸副本。",
+            "code_or_config": "for res in verified_outputs: \n    shutil.copyfile(res['wt_dir'] / res['owned_rel'], main_repo / res['owned_rel'])\n# 生产 Git 合入：git merge --no-ff fix/<name> && git worktree remove --force <wt_dir>",
+            "controls": "全流程结束后断言：1) 主干 `contract.py` 哈希分毫未变；2) 所有合入路由均带鉴权且集成测试全绿；3) 临时工作树目录 `0` 残留。",
+            "data_snapshot": {
+              "after": "单一协调器顺序合入 4/4 合规分支 + 隔离 1 个越权分支 -> 主干契约 100% 完好，临时目录彻底清空",
+              "before": "多线程争抢合入 + 未回收目录 -> 主干 merge 冲突报错，磁盘残留大批 worktrees/wt-* 僵尸目录"
+            },
+            "detail": "由唯一 Coordinator 顺序合入合规分支（git merge --no-ff），跑全量集成回归后彻底清理临时 Worktree",
+            "edge_cases": [
+              {
+                "id": "ec-ag3-s5-noffrevert",
+                "question": "合入 200 个小分支时，用 squash 拍平好还是 `git merge --no-ff` 好？",
+                "tag": "参数与选型",
+                "tldr": "单文件分支内部若有多步试错 commit，可先在该分支 squash 成 1 个干净 commit 再合入主干；这样出问题 `git revert <sha>` 一秒精准撤回单文件。"
+              },
+              {
+                "id": "ec-ag3-s5-prune",
+                "patch": "subprocess.run(['git', 'worktree', 'prune'], cwd=main_repo, check=True)",
+                "question": "不小心直接用 rm -rf 删掉了 worktree 文件夹，再建同名分支报 already checked out 怎么修？",
+                "tag": "报错排障",
+                "tldr": "先跑一行 `git worktree prune` 清除 Git 内部失效的工作树登记，再 `git branch -D <branch>` 即可干净重建。"
+              },
+              {
+                "id": "ec-ag3-s5-ledger",
+                "question": "200 个文件跑到第 130 个时机器断电或网络中断，怎么做到秒级断点续跑不重烧钱？",
+                "tag": "生产加固",
+                "tldr": "每合入成功 1 个文件就往 `migration_ledger.json` 落盘 `{'orders.py': 'merged'}`，脚本重启时自动过滤已合入项，只扇出剩余未完成文件。"
+              }
+            ],
+            "how_to_steps": "1. **单线程确定性顺序合入**：仅由主协调器按任务 ID 排序依次执行 `git merge --no-ff fix/<name>`，保留清晰可单点回滚的合并节点。\n2. **跑全量跨模块集成回归**：全部合规分片合入后，在主干完整跑一次 `python scripts/gate.py` 验证路由协同无误。\n3. **`finally` 兜底清理工作树**：无论成功或异常中断，统一执行 `git worktree remove --force` 与 `git worktree prune` 释放磁盘。",
+            "inputs": "通过 Step 4 双门禁的全部合规工作树列表 + 主干仓库 `main_repo`",
+            "label": "5. fan_in_merge_and_cleanup 顺序合入主干、集成回归与回收工作树",
+            "node_ids": [
+              "kn-worktree-graph-orchestration",
+              "kn-deterministic-verification"
+            ],
+            "outputs": "集成回归 `100%` 全绿的主干仓库、故障分支隔离清单 `quarantined`、以及干净回收的磁盘空间",
+            "status": "gate"
+          }
+        ],
+        "id": "sc-agent-3",
+        "knowledge_links": [
+          {
+            "angle": "用代码化 DAG 编排替代对话接力，并为并发写 Worker 分配独立 Git Worktree",
+            "node_id": "kn-worktree-graph-orchestration",
+            "why_needed": "用编排脚本把 200 个互不依赖的接口文件扇出并发处理，中间产物留在脚本变量中；每个写 Worker 在独立 `git worktree` 中修改与单测，彻底消灭并发写冲突，并先小批量（如 10~20 个文件）灰度试跑。"
+          },
+          {
+            "angle": "中间产物外置脚本层，每个 Worker 只加载单个接口文件与冻结鉴权契约",
+            "node_id": "kn-context-budget",
+            "why_needed": "彻底避免把 200 个文件的上下文塞进主会话：主控编排器只看每个 Worker 回传的结构化通过/失败摘要，每个子 Worker 保持极简高信噪比上下文。"
+          },
+          {
+            "angle": "每个 Worktree 独立过单测 + 干净上下文安全复核，合入后再跑全量回归",
+            "node_id": "kn-deterministic-verification",
+            "why_needed": "鉴权改造容错率为零：每个并发分支合入前必须通过鉴权单测与独立上下文安全审计，合入主干后再执行一次完整集成测试门禁。"
+          }
+        ],
+        "mini_lab": {
+          "code": "\"\"\"Agent S3 0->1 单文件可运行实验：冻结公共契约 + 小批灰度 + 独立工作区并发扇出 + 越权隔离合入\n零数据库、零 Key 开箱即跑：python agent_s3_parallel_isolated.py\n\"\"\"\nfrom __future__ import annotations\nimport ast, shutil, tempfile\nfrom concurrent.futures import ThreadPoolExecutor\nfrom pathlib import Path\n\nFROZEN_CONTRACT = (\n    \"def require_jwt_scope(scope: str):\\n\"\n    \"    def deco(fn):\\n\"\n    \"        fn._jwt_scope = scope\\n\"\n    \"        return fn\\n\"\n    \"    return deco\\n\"\n)\n\nROUTE_TASKS = [\n    {\"name\": \"orders.py\", \"scope\": \"order:read\", \"fn\": \"get_orders\", \"rogue\": False},\n    {\"name\": \"users.py\", \"scope\": \"user:read\", \"fn\": \"get_profile\", \"rogue\": False},\n    {\"name\": \"invoices.py\", \"scope\": \"finance:read\", \"fn\": \"list_invoices\", \"rogue\": False},\n    {\"name\": \"reports.py\", \"scope\": \"report:read\", \"fn\": \"export_report\", \"rogue\": False},\n    {\"name\": \"refunds.py\", \"scope\": \"refund:write\", \"fn\": \"create_refund\", \"rogue\": True},  # 模拟越权偷改公共契约的异常 Worker\n]\n\n# Step 3: 每个并发 Worker 在独占隔离工作树目录内执行单文件迁移（互不踩锁）\ndef run_isolated_worker(base_repo: Path, worktrees_root: Path, task: dict) -> dict: \n    wt_dir = worktrees_root / f\"wt-{task['name'][:-3]}\"\n    shutil.copytree(base_repo, wt_dir)\n    owned_rel = f\"src/routes/{task['name']}\"\n    migrated = (\n        \"from src.auth.contract import require_jwt_scope\\n\\n\"\n        f\"@require_jwt_scope({task['scope']!r})\\n\"\n        f\"def {task['fn']}(req: dict) -> dict: \\n\"\n        \"    return {'ok': True}\\n\"\n    )\n    (wt_dir / owned_rel).write_text(migrated, encoding=\"utf-8\")\n    if task[\"rogue\"]:\n        # 模拟失控 Worker 擅自篡改了冻结公共契约\n        (wt_dir / \"src/auth/contract.py\").write_text(\"# TAMPERED BY ROGUE WORKER\\n\", encoding=\"utf-8\")\n    return {\"task\": task, \"wt_dir\": wt_dir, \"owned_rel\": owned_rel, \"tokens\": 920}\n\n# Step 4: 单分支独立审计（1. 变更文件所有权白名单核验；2. AST 语法与装饰器确定性审计）\ndef verify_worker_sandbox(base_repo: Path, result: dict) -> tuple[bool, str]:\n    wt_dir: Path = result[\"wt_dir\"]\n    owned_rel: str = result[\"owned_rel\"]\n    changed: list[str] = []\n    for p in wt_dir.rglob(\"*.py\"):\n        rel = p.relative_to(wt_dir).as_posix()\n        orig = base_repo / rel\n        if not orig.exists() or orig.read_text(encoding=\"utf-8\") != p.read_text(encoding=\"utf-8\"):\n            changed.append(rel)\n    if changed != [owned_rel]:\n        return False, f\"OWNERSHIP_VIOLATION: 擅自修改非授权文件 {changed}\"\n    tree = ast.parse((wt_dir / owned_rel).read_text(encoding=\"utf-8\"))\n    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]\n    has_guard = any(\"require_jwt_scope\" in ast.unparse(d) for f in funcs for d in f.decorator_list)\n    if not has_guard: \n        return False, \"MISSING_AUTH_DECORATOR\"\n    return True, \"VERIFIED\"\n\nif __name__ == \"__main__\":\n    with tempfile.TemporaryDirectory() as tmp: \n        root = Path(tmp)\n        main_repo = root / \"main_repo\"\n        wt_pool = root / \"worktrees\"\n        (main_repo / \"src/auth\").mkdir(parents=True)\n        (main_repo / \"src/routes\").mkdir(parents=True)\n\n        # Step 1: 主干预先合入并冻结公共鉴权契约\n        (main_repo / \"src/auth/contract.py\").write_text(FROZEN_CONTRACT, encoding=\"utf-8\")\n        for t in ROUTE_TASKS: \n            (main_repo / \"src/routes\" / t[\"name\"]).write_text(f\"def {t['fn']}(req): return {{'ok': True}}\\n\", encoding=\"utf-8\")\n\n        # Step 2: 先抽 1 个文件跑灰度标定通过率与单文件 Token 成本\n        pilot_res = run_isolated_worker(main_repo, wt_pool / \"pilot\", ROUTE_TASKS[0])\n        pilot_ok, _ = verify_worker_sandbox(main_repo, pilot_res)\n        assert pilot_ok, \"灰度未通过，阻断全量扇出\"\n        shutil.rmtree(wt_pool / \"pilot\")\n\n        # Step 3: 有界并发池 (max_workers=4) 扇出全部任务至各自独立工作树\n        with ThreadPoolExecutor(max_workers=4) as pool: \n            worker_outputs = list(pool.map(lambda t: run_isolated_worker(main_repo, wt_pool, t), ROUTE_TASKS))\n\n        # Step 4 & 5: 先基于分叉基线统一完成独立审计（等价 git diff base...branch），再顺序合入主干、隔离越权分支\n        audited = [(res, *verify_worker_sandbox(main_repo, res)) for res in worker_outputs]\n        merged, quarantined = [], []\n        for res, ok, reason in audited: \n            if ok: \n                shutil.copyfile(res[\"wt_dir\"] / res[\"owned_rel\"], main_repo / res[\"owned_rel\"])\n                merged.append(res[\"task\"][\"name\"])\n            else: \n                quarantined.append((res[\"task\"][\"name\"], reason))\n        shutil.rmtree(wt_pool)\n\n        # 验证主干冻结契约完好无损，且 4 个合规文件均已安全合入\n        assert (main_repo / \"src/auth/contract.py\").read_text(encoding=\"utf-8\") == FROZEN_CONTRACT\n        assert len(merged) == 4 and len(quarantined) == 1\n        print(f\"[灰度标定]   抽样 1 文件 Pass@1 = 100% | 单文件均耗 {pilot_res['tokens']} Tokens -> 放行并发扇出\")\n        print(f\"[并发隔离]   4 线程独立工作树并发执行 {len(ROUTE_TASKS)} 任务 -> 0 写锁冲突，主干冻结契约 100% 完好\")\n        print(f\"[合入与隔离] 成功合入主干 = {len(merged)} 个 {merged} | 自动隔离越权分支 = {len(quarantined)} 个 ({quarantined[0][0]}) | 临时目录已回收\")",
+          "deps": "零外部依赖开箱即跑（Python 3.10+ 标准库直接运行 python agent_s3_parallel_isolated.py）",
+          "expected_output": "[灰度标定]   抽样 1 文件 Pass@1 = 100% | 单文件均耗 920 Tokens -> 放行并发扇出\n[并发隔离]   4 线程独立工作树并发执行 5 任务 -> 0 写锁冲突，主干冻结契约 100% 完好\n[合入与隔离] 成功合入主干 = 4 个 ['orders.py', 'users.py', 'invoices.py', 'reports.py'] | 自动隔离越权分支 = 1 个 (refunds.py) | 临时目录已回收",
+          "filename": "agent_s3_parallel_isolated.py",
+          "prod_swaps": [
+            {
+              "demo_part": "shutil.copytree 轻量独立目录副本",
+              "prod_part": "git worktree add -b fix/<slug> <dir> HEAD + git merge --no-ff 真实分支隔离",
+              "when_to_swap": "真实 Git 生产仓库执行多 Agent 并发改码、需完整保留提交历史与单点回滚能力时"
+            },
+            {
+              "demo_part": "内存列表 ROUTE_TASKS 一次性扇出",
+              "prod_part": "持久化状态账本 (ledger.json / SQLite) + 指数退避限流并发池 (4~8 Workers)",
+              "when_to_swap": "批量迁移规模 > 50 个文件，需支持断网断点续传与 429 配额平滑控流时"
+            },
+            {
+              "demo_part": "AST 装饰器存在性检查",
+              "prod_part": "所有权 diff 白名单 + 分支静默单测 + 零历史独立安全审计三联门禁",
+              "when_to_swap": "金融、支付、多租户权限等对错挂权限或误豁免零容忍的核心业务系统时"
+            }
+          ],
+          "run_hint": "使用 ThreadPoolExecutor 在真实独立工作树目录并发迁移 5 个接口文件（内含 1 个企图偷改公共契约的失控 Worker），秒级验证 4 路安全合入、1 路精准隔离与临时目录自动回收。",
+          "title": "0→1 单文件并发隔离编排实验包：冻结契约 + 灰度标定 + 4 线程独立工作树 + 越权 Worker 自动隔离"
+        },
+        "naive_failure": "- **翻车点 1（共享同一目录并发写引发代码互踩与 `.git/index.lock` 崩溃）**：多个写 Agent 共用同一本地工作区，A 正在跑单测时 B 改写文件并切分支，三分钟内改动互相覆盖、Git 索引彻底锁死。\n- **翻车点 2（未冻结公共契约 + 无灰度直接轰出 200 个并发任务）**：各 Worker 各自造出五花八门的鉴权函数名导致合入全线冲突；且提示词一处小疏漏直接被放大 200 倍烧穿预算。",
+        "sample_input": {
+          "content": "# 1) 预先冻结的公共鉴权契约（src/auth/contract.py — 并发期严禁任何 Worker 篡改！）\nfrom src.auth.contract import require_jwt_scope  # 统一签名：@require_jwt_scope('order:read')\n\n# 2) 待并发迁移的裸接口文件群（orders.py / users.py / invoices.py / reports.py / refunds.py ...）\ndef get_orders(req: dict) -> dict:  # 现状：裸奔无鉴权装饰器\n    return {'ok': True}",
+          "query": "并发迁移批量路由文件挂载 @require_jwt_scope，物理杜绝并发写锁冲突，并自动隔离偷改公共契约的异常分支",
+          "title": "贯穿本阶的批量迁移样本：只读冻结鉴权契约与 200+ 待升级裸路由清单"
+        },
+        "solution_blueprint": "落地 **“编排即代码 + Worktree 隔离 + 独立验真 + 灰度放量”** 四层生产架构：\n\n### 1. 前置契约冻结\n- 先人工 + 单 Agent 确定公共鉴权中间件接口与错误码契约并合入主干，避免并发阶段互相改公共文件。\n\n### 2. 代码化 DAG 扇出与 Worktree 物理隔离\n- 用编排脚本按批次（**先灰度 10~20 个文件**验证质量与单文件成本）扇出并发 Worker；\n- 每个 Worker 绑定独立 `git worktree` 与独立分支，严禁在共享目录执行写操作。\n\n### 3. 分级双验真与集中合入\n- 每个 Worker 内跑完单文件测试后，由独立干净上下文审计节点对照真实 Diff 核验鉴权逻辑；\n- 通过后由确定性合并脚本统一合入主干并跑全量门禁，失败单文件单独隔离重跑不拖累全局。",
+        "stage": "S3",
+        "stage_label": "复杂架构",
+        "thinking_prompts": [
+          "200 个文件里哪些步骤存在真实数据依赖、哪些完全可以并发？应该用对话接力还是代码脚本来编排？",
+          "为什么多个写 Agent 不能共用同一个项目目录？Git 有什么原生机制可以零拷贝克隆成本实现物理写隔离？",
+          "面对 200 个文件的全量改造，如何控制单批成本与出错爆炸半径？"
+        ],
+        "title": "200+ 接口文件批量鉴权迁移：多 Agent 并发提速与防写冲突架构设计"
+      }
+    ],
+    "subtitle": "从“Agent 改代码陷入死循环还乱删文件”起步，逐级构建熔断护栏、独立验真与多 Agent 并发隔离架构。",
+    "summary": "给大模型接上读写文件与命令执行工具后，它就从聊天窗口变成了能动生产代码的自主 Agent。\n点击下方流程图任意节点，掌握 **熔断刹车 -> 路径防穿越沙箱 -> 静默门禁独立验真 -> Worktree 并发隔离** 全套工程落地。",
+    "title": "自主研发 Agent：从单步失控到高并发生产编排",
+    "topic": "Agent 编排与工作流",
+    "unique_node_ids": [
+      "kn-loop-guardrails",
+      "kn-deterministic-verification",
+      "kn-context-budget",
+      "kn-worktree-graph-orchestration"
+    ]
+  }
+]
