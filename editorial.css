@@ -1,0 +1,1138 @@
+/* ==========================================================================
+   AI Frontier Forge — Pure Style 1: Warm Editorial Craft (暖纸书房 · 人文杂志风)
+   Dual-Theme Editorial Shell (Warm Parchment Light + Deep Espresso Dark)
+   Desktop Centered Masthead + On-Demand Index Drawer + Mobile Bottom Bar
+   ========================================================================== */
+
+body {
+  font-family: var(--font-sans);
+  background: var(--bg);
+  color: var(--text);
+  line-height: 1.68;
+}
+
+/* ==================== 1. Shell Reset: Centered Canvas + On-Demand Drawer ==================== */
+
+.app-layout {
+  display: block;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+.workspace-main {
+  width: 100%;
+  min-width: 0;
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Slide-over Index & Tools Drawer (Desktop on-demand + Mobile "更多") */
+.app-rail {
+  position: fixed;
+  top: 0;
+  left: 0;
+  bottom: 0;
+  width: min(300px, 86vw);
+  height: 100vh;
+  height: 100dvh;
+  transform: translateX(-104%);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+  background: var(--bg-card);
+  border-right: 1px solid var(--border);
+  box-shadow: var(--shadow-rail);
+  z-index: 120;
+}
+
+.app-rail.mobile-open {
+  transform: translateX(0);
+}
+
+.rail-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(24, 18, 14, 0.42);
+  backdrop-filter: blur(2px);
+  z-index: 110;
+}
+
+[data-theme="light"] .rail-backdrop {
+  background: rgba(36, 28, 24, 0.28);
+}
+
+.rail-brand {
+  padding: 14px 14px 12px;
+  border-bottom: 1px solid var(--border);
+  justify-content: space-between;
+}
+
+.rail-brand-title {
+  font-family: var(--font-serif);
+  font-size: 1.02rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.rail-close-btn {
+  display: inline-flex !important;
+}
+
+.rail-dock {
+  background: var(--bg-soft);
+  border-top: 1px solid var(--border);
+}
+
+.rail-dock-mini-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rail-nav-btn.active,
+.rail-tree-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: transparent;
+}
+
+/* ==================== 2. Style 1 Editorial Top Masthead ==================== */
+
+.editorial-masthead {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+  background: rgba(251, 247, 240, 0.92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--border);
+}
+
+:root:not([data-theme="light"]) .editorial-masthead {
+  background: rgba(23, 19, 17, 0.92);
+}
+
+.masthead-inner {
+  max-width: 1140px;
+  margin: 0 auto;
+  padding: 0 28px;
+  height: 62px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.masthead-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: none;
+  border: none;
+  padding: 4px 0;
+  cursor: pointer;
+  color: var(--text);
+  text-align: left;
+  flex-shrink: 0;
+}
+
+.masthead-logo {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  object-fit: cover;
+  border: none;
+  flex-shrink: 0;
+}
+
+.masthead-title {
+  font-family: var(--font-serif);
+  font-size: 1.18rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text);
+  line-height: 1.1;
+  white-space: nowrap;
+}
+
+.masthead-edition {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--accent);
+  letter-spacing: 0.03em;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.masthead-nav {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.masthead-nav-btn {
+  position: relative;
+  background: none;
+  border: none;
+  padding: 8px 9px;
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  cursor: pointer;
+  border-radius: 6px;
+  transition: color 0.18s ease, background 0.18s ease;
+  white-space: nowrap;
+}
+
+.masthead-nav-btn:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.masthead-nav-btn.active {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.masthead-nav-btn.active::after {
+  content: "";
+  position: absolute;
+  left: 11px;
+  right: 11px;
+  bottom: -11px;
+  height: 2px;
+  background: var(--accent);
+  border-radius: 2px;
+}
+
+.masthead-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.masthead-search-btn {
+  background: var(--bg-soft) !important;
+  border: 1px solid var(--border) !important;
+  color: var(--text-muted) !important;
+  gap: 6px;
+  padding: 5px 10px !important;
+}
+
+.masthead-search-btn:hover {
+  border-color: var(--border-strong) !important;
+  color: var(--text) !important;
+}
+
+.masthead-search-btn .kbd-hint {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  opacity: 0.8;
+}
+
+/* ==================== 3. Context Sub-Toolbar & KB Sub-Tabs ==================== */
+
+.app-layout.is-overview .main-toolbar {
+  display: none !important;
+}
+
+.main-toolbar {
+  position: static;
+  background: transparent;
+  border-bottom: 1px solid var(--border);
+  padding: 0;
+  backdrop-filter: none;
+  z-index: 45;
+}
+
+.toolbar-inner {
+  max-width: 1140px;
+  margin: 0 auto;
+  padding: 12px 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.view-title {
+  font-family: var(--font-serif);
+  font-size: 1.15rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.kb-subtabs {
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-soft);
+}
+
+.kb-subtabs-inner {
+  max-width: 1140px;
+  margin: 0 auto;
+  padding: 8px 28px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.kb-subtabs-inner::-webkit-scrollbar {
+  display: none;
+}
+
+.kb-subtab-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  font-size: 0.83rem;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: all 0.16s ease;
+}
+
+.kb-subtab-btn:hover {
+  color: var(--text);
+  background: var(--bg-card);
+}
+
+.kb-subtab-btn.active {
+  background: var(--bg-card);
+  color: var(--accent);
+  border-color: var(--border);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(36, 28, 24, 0.04);
+}
+
+.active-chips-bar {
+  max-width: 1140px;
+  width: 100%;
+  margin: 12px auto 0;
+  padding: 0 28px;
+  border-bottom: none;
+  background: transparent;
+}
+
+/* ==================== 4. Main Centered Reading Canvas & Footer ==================== */
+
+.workspace-content {
+  width: 100%;
+  max-width: 1140px;
+  margin: 0 auto;
+  padding: 32px 28px 56px;
+  flex: 1;
+}
+
+.app-layout.is-overview .workspace-content {
+  padding-top: 40px;
+}
+
+.footer {
+  margin-top: auto;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  padding: 0;
+}
+
+.footer-inner {
+  max-width: 1140px;
+  margin: 0 auto;
+  padding: 20px 28px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.footer-left,
+.footer-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.footer-brand strong {
+  font-family: var(--font-serif);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* ==================== 5. Warm Editorial Controls, Buttons & Badges ==================== */
+
+.btn {
+  border-radius: 7px;
+  font-weight: 500;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease;
+}
+
+.btn-primary {
+  background: var(--accent) !important;
+  color: #fbf7f0 !important;
+  border: 1px solid var(--accent) !important;
+  box-shadow: none !important;
+}
+
+.btn-primary:hover {
+  background: var(--accent-strong) !important;
+  border-color: var(--accent-strong) !important;
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.btn-ghost:hover {
+  background: var(--bg-soft);
+  border-color: var(--border-strong);
+}
+
+.count-pill {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-soft);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.badge {
+  border-radius: 5px;
+  font-weight: 500;
+  background: var(--bg-soft);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.badge-green {
+  background: var(--green-soft);
+  color: var(--green);
+  border-color: transparent;
+}
+
+.badge-high {
+  background: var(--red-soft);
+  color: var(--red);
+  border-color: transparent;
+}
+
+.badge-medium {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border-color: transparent;
+}
+
+.badge-classic,
+.digest-issue-badge {
+  background: var(--accent-soft) !important;
+  color: var(--accent) !important;
+  border-color: transparent !important;
+}
+
+.card,
+.stat-card,
+.index-list,
+.digest-switcher-bar {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: none;
+}
+
+.progress-bar {
+  background: var(--border);
+  height: 5px;
+  border-radius: 999px;
+}
+
+.progress-fill {
+  background: var(--accent);
+}
+
+/* ==================== 6. Style 1 Editorial Homepage ==================== */
+
+.ed-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(260px, 0.85fr);
+  gap: 44px;
+  align-items: center;
+  padding: 12px 0 40px;
+  border-bottom: 1px solid var(--border);
+}
+
+.ed-eyebrow {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin-bottom: 14px;
+}
+
+.ed-hero-title {
+  font-family: var(--font-serif);
+  font-size: clamp(1.95rem, 3.6vw, 2.85rem);
+  line-height: 1.24;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0 0 18px;
+  letter-spacing: -0.02em;
+}
+
+.ed-hero-desc {
+  font-size: 0.98rem;
+  line-height: 1.78;
+  color: var(--text-muted);
+  max-width: 540px;
+  margin: 0 0 26px;
+}
+
+.ed-hero-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ed-hero-actions .btn {
+  padding: 10px 20px;
+  font-size: 0.88rem;
+}
+
+/* Tactile Ex Libris Bookplate */
+.ed-bookplate {
+  background: var(--bg-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 24px 26px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.ed-bookplate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  letter-spacing: 0.08em;
+}
+
+.ed-bookplate-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.ed-bookplate-svg {
+  width: 100%;
+  height: 108px;
+  display: block;
+}
+
+.ed-bookplate-quote {
+  font-family: var(--font-serif);
+  font-style: italic;
+  font-size: 0.88rem;
+  line-height: 1.65;
+  color: var(--text-muted);
+  margin: 0;
+}
+
+.ed-bookplate-stats {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.ed-bp-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ed-bp-num {
+  font-family: var(--font-mono);
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.ed-bp-label {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+/* 4 Concise Editorial Module Cards */
+.ed-modules-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+  margin: 34px 0 42px;
+}
+
+.ed-module-card {
+  appearance: none;
+  text-align: left;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 20px 20px 18px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 26px;
+  cursor: pointer;
+  color: var(--text);
+  transition: border-color 0.18s ease, background 0.18s ease, transform 0.18s ease;
+}
+
+.ed-module-card:hover {
+  background: var(--bg-soft);
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.ed-module-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--accent);
+}
+
+.ed-module-code {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+}
+
+.ed-module-title {
+  font-family: var(--font-serif);
+  font-size: 1.12rem;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0 0 4px;
+}
+
+.ed-module-metric {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Calm 2-Column Editorial Study Band */
+.ed-lower-band {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr);
+  gap: 36px;
+  padding-top: 8px;
+}
+
+.ed-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 16px;
+}
+
+.ed-section-title {
+  font-family: var(--font-serif);
+  font-size: 1.1rem;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0;
+}
+
+.ed-section-meta {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-muted);
+}
+
+.ed-digest-headline {
+  font-family: var(--font-serif);
+  font-size: 1.2rem;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text);
+  margin: 0 0 8px;
+}
+
+.ed-digest-summary {
+  font-size: 0.88rem;
+  line-height: 1.72;
+  color: var(--text-muted);
+  margin: 0 0 18px;
+}
+
+.ed-index-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.ed-index-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 6px;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  border-left: none;
+  border-right: none;
+  border-top: none;
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+  transition: background 0.15s ease, padding-left 0.15s ease;
+}
+
+.ed-index-row:hover {
+  background: var(--bg-soft);
+  padding-left: 10px;
+}
+
+.ed-index-num {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.ed-index-text {
+  font-size: 0.89rem;
+  font-weight: 500;
+  color: var(--text);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ed-index-tag {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ed-digest-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 16px;
+  flex-wrap: wrap;
+}
+
+.ed-trends-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.ed-radar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ed-radar-item {
+  appearance: none;
+  width: 100%;
+  background: transparent;
+  border: none;
+  padding: 4px 0;
+  text-align: left;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.ed-radar-item:hover .ed-radar-name {
+  color: var(--accent);
+}
+
+.ed-radar-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.ed-radar-name {
+  font-size: 0.86rem;
+  font-weight: 500;
+  color: var(--text);
+  transition: color 0.15s ease;
+}
+
+.ed-radar-stat {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.ed-full-digest-wrap {
+  margin-top: 32px;
+  padding-top: 28px;
+  border-top: 1px solid var(--border);
+}
+
+/* ==================== 7. Inner Views Editorial Polish ==================== */
+
+.index-row {
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.15s ease;
+}
+
+.index-row:hover {
+  background: var(--bg-soft);
+}
+
+.index-row-title {
+  font-family: var(--font-serif);
+  font-size: 0.98rem;
+  font-weight: 600;
+  line-height: 1.48;
+}
+
+.index-row-desc {
+  font-size: 0.84rem;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+/* Calm editorial reader drawer */
+.reader-drawer {
+  background: var(--bg-card);
+  border-left: 1px solid var(--border);
+}
+
+.drawer-header,
+.drawer-footer {
+  background: var(--bg-soft);
+  border-color: var(--border);
+}
+
+.drawer-title {
+  font-family: var(--font-serif);
+  font-weight: 600;
+}
+
+/* Harmonize Academy, Open Courses & Scenarios hero cards with Warm Parchment */
+.primer-hero,
+.oc-hero,
+.sc-hero-card,
+.digest-hero {
+  background: var(--bg-card) !important;
+  border: 1px solid var(--border) !important;
+  box-shadow: none !important;
+}
+
+.primer-hero-title,
+.oc-hero-title,
+.digest-headline,
+.primer-reader-title,
+.oc-lec-title {
+  font-family: var(--font-serif);
+}
+
+.primer-banner-badge {
+  background: var(--accent-soft) !important;
+  color: var(--accent) !important;
+  border-color: transparent !important;
+}
+
+.primer-ring-num {
+  color: var(--accent) !important;
+  font-family: var(--font-mono);
+}
+
+.academy-track-btn {
+  display: inline-flex !important;
+  flex-wrap: nowrap !important;
+  align-items: center !important;
+  text-align: left !important;
+}
+
+.academy-track-btn svg,
+.academy-track-btn .fi {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1180px) {
+  .masthead-edition {
+    display: none !important;
+  }
+}
+
+/* Mobile Bottom Bar (hidden on desktop) */
+.mobile-bottom-nav {
+  display: none;
+}
+
+/* ==================== 8. Tablet & Mobile First-Class Responsive UX ==================== */
+
+@media (max-width: 980px) {
+  .masthead-edition,
+  .masthead-desktop-only {
+    display: none !important;
+  }
+
+  .masthead-inner,
+  .toolbar-inner,
+  .kb-subtabs-inner,
+  .workspace-content,
+  .footer-inner {
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+
+  .ed-hero {
+    grid-template-columns: 1fr;
+    gap: 24px;
+    padding-bottom: 28px;
+  }
+
+  .ed-bookplate {
+    max-width: 480px;
+  }
+
+  .ed-modules-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ed-lower-band {
+    grid-template-columns: 1fr;
+    gap: 28px;
+  }
+}
+
+@media (max-width: 768px) {
+  .masthead-nav,
+  .masthead-index-btn,
+  .masthead-search-label,
+  .masthead-search-btn .kbd-hint,
+  .masthead-theme-text {
+    display: none !important;
+  }
+
+  .masthead-inner {
+    height: 54px;
+    padding: 0 16px;
+  }
+
+  .masthead-title {
+    font-size: 1.08rem;
+  }
+
+  .masthead-actions {
+    gap: 8px;
+  }
+
+  .masthead-search-btn,
+  .masthead-icon-btn {
+    min-width: 38px;
+    min-height: 38px;
+    padding: 0 9px !important;
+    justify-content: center;
+  }
+
+  .toolbar-inner {
+    padding: 10px 16px;
+    gap: 10px;
+  }
+
+  .toolbar-search-box {
+    flex: 1 1 140px;
+  }
+
+  .kb-subtabs-inner {
+    padding: 8px 16px;
+  }
+
+  .workspace-content {
+    padding: 20px 16px 36px;
+  }
+
+  .app-layout.is-overview .workspace-content {
+    padding-top: 22px;
+  }
+
+  .ed-hero {
+    padding: 4px 0 24px;
+    gap: 20px;
+  }
+
+  .ed-hero-title {
+    font-size: 1.68rem;
+    margin-bottom: 12px;
+  }
+
+  .ed-hero-desc {
+    font-size: 0.9rem;
+    margin-bottom: 18px;
+  }
+
+  .ed-hero-actions .btn {
+    min-height: 44px;
+    padding: 10px 16px;
+  }
+
+  .ed-bookplate {
+    padding: 18px;
+    gap: 14px;
+  }
+
+  .ed-bookplate-svg {
+    height: 82px;
+  }
+
+  .ed-modules-grid {
+    gap: 12px;
+    margin: 24px 0 28px;
+  }
+
+  .ed-module-card {
+    padding: 15px 14px;
+    gap: 18px;
+    min-height: 112px;
+  }
+
+  .ed-module-title {
+    font-size: 1rem;
+  }
+
+  .ed-index-row {
+    padding: 13px 4px;
+    min-height: 46px;
+  }
+
+  /* Leave room for fixed thumb-zone bottom bar */
+  .workspace-main {
+    padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .footer-inner {
+    padding: 16px 16px 24px;
+    font-size: 0.76rem;
+  }
+
+  .footer-note {
+    display: none;
+  }
+
+  /* Native-feel Thumb-Zone Fixed Bottom Tab Bar */
+  .mobile-bottom-nav {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 80;
+    background: rgba(251, 247, 240, 0.96);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-top: 1px solid var(--border);
+    padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
+  }
+
+  :root:not([data-theme="light"]) .mobile-bottom-nav {
+    background: rgba(23, 19, 17, 0.96);
+  }
+
+  .mobile-bottom-nav .mobile-qtab {
+    appearance: none;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-height: 46px;
+    padding: 4px 2px;
+    border-radius: 8px;
+    font-size: 0.69rem;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .mobile-bottom-nav .mobile-qtab.active {
+    color: var(--accent);
+    font-weight: 600;
+    background: var(--accent-soft);
+  }
+
+  /* Raise back-to-top button above mobile bottom nav */
+  .back-to-top {
+    bottom: calc(74px + env(safe-area-inset-bottom, 0px)) !important;
+    right: 14px !important;
+  }
+
+  /* Native-feel Bottom Sheet Filter Popover on Mobile */
+  .filter-popover {
+    position: fixed !important;
+    left: 0 !important;
+    right: 0 !important;
+    bottom: 0 !important;
+    top: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    max-height: 80dvh !important;
+    overflow-y: auto;
+    border-radius: 18px 18px 0 0 !important;
+    padding: 18px 18px calc(20px + env(safe-area-inset-bottom, 0px)) !important;
+    background: var(--bg-card) !important;
+    border: 1px solid var(--border) !important;
+    border-bottom: none !important;
+    box-shadow: var(--shadow-elev) !important;
+    z-index: 140 !important;
+  }
+
+  .index-row {
+    padding: 14px 14px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .index-row-actions {
+    justify-content: flex-end;
+  }
+}
